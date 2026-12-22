@@ -1,5 +1,6 @@
 import base64
 import json
+import random
 import urllib.parse
 from io import BytesIO
 from pathlib import Path
@@ -108,16 +109,46 @@ def extrair_imagem_bytes(response) -> bytes | None:
     return None
 
 
-def gerar_imagem_fallback(prompt_texto: str) -> bytes | None:
-    encoded = urllib.parse.quote(prompt_texto.strip())
-    url = f"https://image.pollinations.ai/prompt/{encoded}?nologo=true"
-    try:
-        r = requests.get(url, timeout=35)
-        if r.ok and r.content:
-            return r.content
-    except Exception:
-        return None
-    return None
+def parece_imagem(data: bytes, content_type: str) -> bool:
+    ctype = (content_type or "").lower()
+    if "image/" in ctype:
+        return True
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8"):
+        return True
+    if data.startswith(b"RIFF") and b"WEBP" in data[:16]:
+        return True
+    return False
+
+
+def gerar_imagem_fallback(prompt_texto: str) -> tuple[bytes | None, str]:
+    texto = prompt_texto.strip()
+    if not texto:
+        return None, "Prompt vazio."
+
+    encoded = urllib.parse.quote(texto)
+    seed = random.randint(1, 999999)
+    urls = [
+        f"https://image.pollinations.ai/prompt/{encoded}?nologo=true&seed={seed}",
+        f"https://pollinations.ai/p/{encoded}?seed={seed}",
+    ]
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    ultimo_motivo = "sem resposta"
+    for url in urls:
+        try:
+            r = requests.get(url, headers=headers, timeout=45)
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if r.ok and r.content and parece_imagem(r.content, ctype):
+                return r.content, "ok"
+            ultimo_motivo = f"HTTP {r.status_code} ({ctype or 'sem Content-Type'})"
+        except requests.Timeout:
+            ultimo_motivo = "timeout (demorou mais de 45s)"
+        except Exception as e:
+            ultimo_motivo = f"falha de conexão ({type(e).__name__})"
+
+    return None, ultimo_motivo
 
 
 # --- Barra lateral ---
@@ -274,10 +305,10 @@ if prompt:
         with st.spinner("Gerando imagem..." if is_img_request else "Pensando..."):
             try:
                 if is_img_request and forcar_fallback:
-                    img_bytes = gerar_imagem_fallback(clean_img_prompt)
+                    img_bytes, motivo = gerar_imagem_fallback(clean_img_prompt)
                     if not img_bytes:
                         raise RuntimeError(
-                            "O gerador externo não respondeu agora."
+                            f"O gerador externo não respondeu agora ({motivo})."
                         )
                     legenda = f"{clean_img_prompt} (gerador externo)"
                     st.image(img_bytes, caption=legenda)
@@ -348,7 +379,7 @@ if prompt:
             except Exception as e:
                 msg_err = str(e)
                 if is_img_request and ("limit: 0" in msg_err or "429" in msg_err):
-                    img_bytes = gerar_imagem_fallback(clean_img_prompt)
+                    img_bytes, motivo = gerar_imagem_fallback(clean_img_prompt)
                     if img_bytes:
                         legenda = f"{clean_img_prompt} (via fallback externo)"
                         st.image(img_bytes, caption=legenda)
@@ -363,7 +394,7 @@ if prompt:
                     else:
                         err = (
                             f"Gemini (`{image_model}`) sem cota (`limit: 0`) e o "
-                            "fallback externo não respondeu agora."
+                            f"fallback externo falhou: **{motivo}**."
                         )
                         st.markdown(err)
                         st.session_state.messages.append(
@@ -375,4 +406,3 @@ if prompt:
                     st.session_state.messages.append(
                         {"role": "assistant", "type": "text", "content": err}
                     )
-
