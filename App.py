@@ -1,6 +1,5 @@
 import base64
 import json
-import time
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -15,7 +14,6 @@ LOCAL_PROFILES = Path("assets/perfis_gmail.json")
 LOCAL_PROFILES.parent.mkdir(exist_ok=True)
 GIST_FILENAME = "perfis_gmail.json"
 MAX_HISTORICO_GIST = 40
-TIPOS_DOCUMENTO = ["txt", "md", "csv", "json", "py", "pdf"]
 
 PRESETS_INSTRUCAO = {
     "Personalizado (manter atual)": None,
@@ -106,21 +104,6 @@ def b64_to_bytes(b64_str: str) -> bytes:
     return base64.b64decode(b64_str.encode("ascii"))
 
 
-def extrair_texto_documento(uploaded_file) -> str:
-    nome = uploaded_file.name.lower()
-    dados = uploaded_file.getvalue()
-    if nome.endswith(".pdf"):
-        try:
-            from pypdf import PdfReader
-
-            reader = PdfReader(BytesIO(dados))
-            texto = "\n".join(p.extract_text() or "" for p in reader.pages[:15]).strip()
-            return texto[:12000] if texto else "(PDF sem texto extraível.)"
-        except Exception:
-            return "(Adicione pypdf no requirements.txt para ler PDFs.)"
-    return dados.decode("utf-8", errors="replace")[:12000]
-
-
 def extrair_fontes_busca(response) -> list[str]:
     fontes = []
     candidates = getattr(response, "candidates", None) or []
@@ -136,38 +119,6 @@ def extrair_fontes_busca(response) -> list[str]:
     return fontes
 
 
-def gerar_com_retry_e_fallback(
-    client: genai.Client,
-    model_name: str,
-    contents,
-    config: types.GenerateContentConfig,
-):
-    alternativo = (
-        "gemini-2.5-flash"
-        if model_name != "gemini-2.5-flash"
-        else "gemini-3.5-flash-lite"
-    )
-    modelos = [model_name, model_name, alternativo, alternativo]
-
-    ultimo_erro = None
-    for idx, modelo_atual in enumerate(modelos):
-        try:
-            resp = client.models.generate_content(
-                model=modelo_atual,
-                contents=contents,
-                config=config,
-            )
-            return resp, modelo_atual
-        except Exception as e:
-            ultimo_erro = e
-            msg = str(e)
-            if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
-                time.sleep(1.0 + idx * 0.5)
-                continue
-            raise
-    raise ultimo_erro
-
-
 def montar_exportacao(bot_name: str, gmail: str, messages: list[dict]) -> str:
     linhas = [
         f"# Conversa com {bot_name}",
@@ -179,8 +130,6 @@ def montar_exportacao(bot_name: str, gmail: str, messages: list[dict]) -> str:
         papel = "Usuário" if m.get("role") == "user" else bot_name
         linhas.append(f"## {papel}")
         linhas.append(m.get("content", ""))
-        if m.get("doc_name"):
-            linhas.append(f"_Documento: {m['doc_name']}_")
         if m.get("used_search"):
             linhas.append("_Fonte: Pesquisa no Google_")
         if m.get("sources"):
@@ -218,6 +167,7 @@ def persistir_estado_gmail(
     return salvar_perfis(perfis_atuais)
 
 
+# --- Barra lateral ---
 with st.sidebar:
     st.header("API Key")
     api_key = st.text_input(
@@ -243,6 +193,7 @@ with st.sidebar:
     if st.session_state.get("gist_aviso"):
         st.warning(st.session_state["gist_aviso"])
 
+    # Troca rápida entre perfis já salvos
     if not gmail_input:
         perfis_disponiveis = carregar_perfis()
         if perfis_disponiveis:
@@ -372,6 +323,7 @@ with st.sidebar:
             use_container_width=True,
         )
 
+# --- Cabeçalho ---
 avatar_chat = avatar_bytes if avatar_bytes else "🤖"
 
 col_img, col_title = st.columns([1, 9], vertical_alignment="center")
@@ -383,23 +335,14 @@ with col_img:
 with col_title:
     st.title(bot_name)
     st.caption(
-        "Envio de documentos (.txt, .md, .csv, .json, .py, .pdf), pesquisa no Google e `/prompt`."
+        "Chat com Gemini, pesquisa no Google e comando `/prompt sua ideia` para gerar prompt em .txt."
     )
 
-documento_enviado = st.file_uploader(
-    "Enviar documento para analisar",
-    type=TIPOS_DOCUMENTO,
-    key="documento_enviado",
-)
-
+# --- Histórico ---
 for idx, msg in enumerate(st.session_state.messages):
     avatar = avatar_chat if msg["role"] == "assistant" else None
     with st.chat_message(msg["role"], avatar=avatar):
         st.markdown(msg["content"])
-        if msg.get("doc_name"):
-            st.caption(f"📄 Documento: `{msg['doc_name']}`")
-        if msg.get("fallback_model"):
-            st.caption(f"⚡ Fallback automático: `{msg['fallback_model']}`")
         if msg.get("used_search"):
             st.caption("🔎 Resposta com Pesquisa no Google")
         if msg.get("sources"):
@@ -415,6 +358,7 @@ for idx, msg in enumerate(st.session_state.messages):
                 key=f"txt_hist_{idx}",
             )
 
+# --- Entrada ---
 prompt = st.chat_input(f"Fale com {bot_name}...")
 
 if prompt:
@@ -425,24 +369,9 @@ if prompt:
     is_prompt_cmd = prompt.lower().startswith("/prompt ")
     ideia_prompt = prompt[8:].strip() if is_prompt_cmd else ""
 
-    doc_nome = None
-    conteudo_msg = prompt
-    if documento_enviado is not None:
-        doc_nome = documento_enviado.name
-        trecho_doc = extrair_texto_documento(documento_enviado)
-        conteudo_msg = (
-            f"{prompt}\n\n[Documento: {doc_nome}]\n```\n{trecho_doc}\n```"
-        )
-
-    msg_user = {"role": "user", "content": conteudo_msg}
-    if doc_nome:
-        msg_user["doc_name"] = doc_nome
-    st.session_state.messages.append(msg_user)
-
+    st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
-        st.markdown(conteudo_msg)
-        if doc_nome:
-            st.caption(f"📄 Documento: `{doc_nome}`")
+        st.markdown(prompt)
 
     with st.chat_message("assistant", avatar=avatar_chat):
         with st.spinner("Montando prompt..." if is_prompt_cmd else "Pensando..."):
@@ -455,15 +384,9 @@ if prompt:
                             "EN: <prompt em inglês com estilo, iluminação, composição e sem texto> "
                             "PT: <resumo curto em português>"
                         )
-                        entrada_prompt = (
-                            f"{ideia_prompt}\n\n{conteudo_msg}"
-                            if doc_nome
-                            else ideia_prompt
-                        )
-                        response, modelo_usado = gerar_com_retry_e_fallback(
-                            client=client,
-                            model_name=model_name,
-                            contents=entrada_prompt,
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=ideia_prompt,
                             config=types.GenerateContentConfig(
                                 system_instruction=instrucao_prompt,
                             ),
@@ -474,8 +397,6 @@ if prompt:
                             f"```\n{prompt_gerado}\n```"
                         )
                         st.markdown(reply)
-                        if modelo_usado != model_name:
-                            st.caption(f"⚡ Fallback automático: `{modelo_usado}`")
                         st.download_button(
                             "Baixar prompt (.txt)",
                             data=prompt_gerado.encode("utf-8"),
@@ -488,9 +409,6 @@ if prompt:
                                 "role": "assistant",
                                 "content": reply,
                                 "prompt_txt": prompt_gerado,
-                                "fallback_model": (
-                                    modelo_usado if modelo_usado != model_name else None
-                                ),
                             }
                         )
                     else:
@@ -510,9 +428,8 @@ if prompt:
                             )
                             for m in st.session_state.messages
                         ]
-                        response, modelo_usado = gerar_com_retry_e_fallback(
-                            client=client,
-                            model_name=model_name,
+                        response = client.models.generate_content(
+                            model=model_name,
                             contents=contents,
                             config=config,
                         )
@@ -520,8 +437,6 @@ if prompt:
                         fontes = extrair_fontes_busca(response) if usar_busca else []
 
                         st.markdown(reply)
-                        if modelo_usado != model_name:
-                            st.caption(f"⚡ Fallback automático: `{modelo_usado}`")
                         if usar_busca:
                             st.caption("🔎 Resposta com Pesquisa no Google")
                         if fontes:
@@ -530,4 +445,28 @@ if prompt:
                                     st.write(f"- {src}")
 
                         st.session_state.messages.append(
-                            
+                            {
+                                "role": "assistant",
+                                "content": reply,
+                                "used_search": usar_busca,
+                                "sources": fontes,
+                            }
+                        )
+            except Exception as e:
+                err = f"Erro: `{e}`"
+                st.markdown(err)
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": err}
+                )
+
+    if salvar_auto_hist and gmail_input:
+        ok, msg_save = persistir_estado_gmail(
+            gmail_input,
+            bot_name,
+            system_instruction,
+            st.session_state.get("avatar_b64", ""),
+            st.session_state.messages,
+        )
+        if not ok:
+            st.toast(msg_save)
+E d
