@@ -1,7 +1,5 @@
 import base64
 import json
-import random
-import urllib.parse
 from io import BytesIO
 from pathlib import Path
 
@@ -9,7 +7,7 @@ import requests
 import streamlit as st
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageDraw
 
 LOCAL_PROFILES = Path("assets/perfis_gmail.json")
 LOCAL_PROFILES.parent.mkdir(exist_ok=True)
@@ -109,46 +107,40 @@ def extrair_imagem_bytes(response) -> bytes | None:
     return None
 
 
-def parece_imagem(data: bytes, content_type: str) -> bool:
-    ctype = (content_type or "").lower()
-    if "image/" in ctype:
-        return True
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return True
-    if data.startswith(b"\xff\xd8"):
-        return True
-    if data.startswith(b"RIFF") and b"WEBP" in data[:16]:
-        return True
-    return False
+def criar_cartao_prompt_png(prompt_texto: str, motivo: str) -> bytes:
+    img = Image.new("RGB", (960, 540), color=(24, 28, 38))
+    draw = ImageDraw.Draw(img)
 
+    draw.rectangle([32, 32, 928, 508], outline=(99, 179, 237), width=3)
+    draw.text((64, 68), "IMAGEM INDISPONIVEL NA API", fill=(255, 214, 102))
+    draw.text((64, 112), f"Motivo: {motivo[:90]}", fill=(180, 190, 210))
+    draw.text(
+        (64, 170),
+        "Prompt pronto para colar em outro gerador:",
+        fill=(255, 255, 255),
+    )
 
-def gerar_imagem_fallback(prompt_texto: str) -> tuple[bytes | None, str]:
-    texto = prompt_texto.strip()
-    if not texto:
-        return None, "Prompt vazio."
+    linhas = []
+    palavras = prompt_texto.strip().split()
+    atual = ""
+    for p in palavras:
+        teste = f"{atual} {p}".strip()
+        if len(teste) <= 58:
+            atual = teste
+        else:
+            linhas.append(atual)
+            atual = p
+    if atual:
+        linhas.append(atual)
 
-    encoded = urllib.parse.quote(texto)
-    seed = random.randint(1, 999999)
-    urls = [
-        f"https://image.pollinations.ai/prompt/{encoded}?nologo=true&seed={seed}",
-        f"https://pollinations.ai/p/{encoded}?seed={seed}",
-    ]
-    headers = {"User-Agent": "Mozilla/5.0"}
+    y = 215
+    for linha in linhas[:7]:
+        draw.text((64, y), linha, fill=(144, 205, 244))
+        y += 36
 
-    ultimo_motivo = "sem resposta"
-    for url in urls:
-        try:
-            r = requests.get(url, headers=headers, timeout=45)
-            ctype = (r.headers.get("Content-Type") or "").lower()
-            if r.ok and r.content and parece_imagem(r.content, ctype):
-                return r.content, "ok"
-            ultimo_motivo = f"HTTP {r.status_code} ({ctype or 'sem Content-Type'})"
-        except requests.Timeout:
-            ultimo_motivo = "timeout (demorou mais de 45s)"
-        except Exception as e:
-            ultimo_motivo = f"falha de conexão ({type(e).__name__})"
-
-    return None, ultimo_motivo
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 # --- Barra lateral ---
@@ -242,8 +234,8 @@ with st.sidebar:
     )
     usar_busca = st.toggle("Pesquisar no Google", value=False)
     modo_imagem = st.toggle("Gerar imagem na próxima mensagem", value=False)
-    forcar_fallback = st.toggle(
-        "Usar gerador externo direto (pular cota 0)",
+    cartao_direto = st.toggle(
+        "Gerar cartão PNG direto (pular cota 0 / 402)",
         value=False,
     )
 
@@ -263,7 +255,7 @@ with col_img:
 with col_title:
     st.title(bot_name)
     st.caption(
-        "Digite `/imagem sua ideia` ou ligue 'Gerar imagem' para criar uma imagem e baixar em PNG."
+        "Digite `/imagem sua ideia` ou ligue 'Gerar imagem' para criar uma imagem ou cartão PNG."
     )
 
 # --- Histórico ---
@@ -291,7 +283,7 @@ if prompt:
         prompt[8:].strip() if prompt.lower().startswith("/imagem ") else prompt
     )
 
-    if not api_key and not (is_img_request and forcar_fallback):
+    if not api_key and not (is_img_request and cartao_direto):
         st.error("Cole sua Gemini API Key na barra lateral.")
         st.stop()
 
@@ -304,20 +296,25 @@ if prompt:
     with st.chat_message("assistant", avatar=avatar_chat):
         with st.spinner("Gerando imagem..." if is_img_request else "Pensando..."):
             try:
-                if is_img_request and forcar_fallback:
-                    img_bytes, motivo = gerar_imagem_fallback(clean_img_prompt)
-                    if not img_bytes:
-                        raise RuntimeError(
-                            f"O gerador externo não respondeu agora ({motivo})."
-                        )
-                    legenda = f"{clean_img_prompt} (gerador externo)"
-                    st.image(img_bytes, caption=legenda)
+                if is_img_request and cartao_direto:
+                    cartao_bytes = criar_cartao_prompt_png(
+                        clean_img_prompt, "Modo cartão direto ativado"
+                    )
+                    legenda = f"{clean_img_prompt} (cartão PNG)"
+                    st.image(cartao_bytes, caption=legenda)
+                    st.download_button(
+                        "Baixar cartão PNG",
+                        data=cartao_bytes,
+                        file_name="prompt_imagem.png",
+                        mime="image/png",
+                        key=f"dl_direct_{len(st.session_state.messages)}",
+                    )
                     st.session_state.messages.append(
                         {
                             "role": "assistant",
                             "type": "image",
                             "content": legenda,
-                            "image_bytes": img_bytes,
+                            "image_bytes": cartao_bytes,
                         }
                     )
                 else:
@@ -379,27 +376,25 @@ if prompt:
             except Exception as e:
                 msg_err = str(e)
                 if is_img_request and ("limit: 0" in msg_err or "429" in msg_err):
-                    img_bytes, motivo = gerar_imagem_fallback(clean_img_prompt)
-                    if img_bytes:
-                        legenda = f"{clean_img_prompt} (via fallback externo)"
-                        st.image(img_bytes, caption=legenda)
-                        st.session_state.messages.append(
-                            {
-                                "role": "assistant",
-                                "type": "image",
-                                "content": legenda,
-                                "image_bytes": img_bytes,
-                            }
-                        )
-                    else:
-                        err = (
-                            f"Gemini (`{image_model}`) sem cota (`limit: 0`) e o "
-                            f"fallback externo falhou: **{motivo}**."
-                        )
-                        st.markdown(err)
-                        st.session_state.messages.append(
-                            {"role": "assistant", "type": "text", "content": err}
-                        )
+                    motivo = "Gemini sem cota (limit: 0); fallback externo 402"
+                    cartao_bytes = criar_cartao_prompt_png(clean_img_prompt, motivo)
+                    legenda = f"Sem cota de imagem — cartão do prompt: {clean_img_prompt}"
+                    st.image(cartao_bytes, caption=legenda)
+                    st.download_button(
+                        "Baixar cartão PNG",
+                        data=cartao_bytes,
+                        file_name="prompt_imagem.png",
+                        mime="image/png",
+                        key=f"dl_fb_{len(st.session_state.messages)}",
+                    )
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "type": "image",
+                            "content": legenda,
+                            "image_bytes": cartao_bytes,
+                        }
+                    )
                 else:
                     err = f"Erro: `{e}`"
                     st.markdown(err)
