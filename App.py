@@ -1,21 +1,85 @@
+import base64
+import json
 from io import BytesIO
 from pathlib import Path
+
+import requests
 import streamlit as st
 from google import genai
 from google.genai import types
 from PIL import Image
 
-ASSETS_DIR = Path("assets")
-ASSETS_DIR.mkdir(exist_ok=True)
-AVATAR_PATH = ASSETS_DIR / "avatar_ia.png"
+LOCAL_PROFILES = Path("assets/perfis_gmail.json")
+LOCAL_PROFILES.parent.mkdir(exist_ok=True)
 
 st.set_page_config(page_title="Agente de IA", page_icon="🤖", layout="wide")
 
-# --- Estado inicial ---
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "bot_name" not in st.session_state:
-    st.session_state.bot_name = "Agente de IA"
+
+
+def normalizar_gmail(email: str) -> str:
+    return email.strip().lower()
+
+
+def carregar_perfis() -> dict:
+    gist_id = st.secrets.get("GIST_ID", "")
+    token = st.secrets.get("GITHUB_TOKEN", "")
+    if gist_id and token:
+        try:
+            r = requests.get(
+                f"https://api.github.com/gists/{gist_id}",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                timeout=15,
+            )
+            if r.ok:
+                files = r.json().get("files", {})
+                first = next(iter(files.values()), None)
+                if first and first.get("content"):
+                    return json.loads(first["content"])
+        except Exception:
+            return {}
+        return {}
+    if LOCAL_PROFILES.exists():
+        return json.loads(LOCAL_PROFILES.read_text(encoding="utf-8"))
+    return {}
+
+
+def salvar_perfis(perfis: dict) -> tuple[bool, str]:
+    conteudo = json.dumps(perfis, ensure_ascii=False, indent=2)
+    gist_id = st.secrets.get("GIST_ID", "")
+    token = st.secrets.get("GITHUB_TOKEN", "")
+    if gist_id and token:
+        r = requests.patch(
+            f"https://api.github.com/gists/{gist_id}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+            },
+            json={"files": {"perfis_gmail.json": {"content": conteudo}}},
+            timeout=15,
+        )
+        if r.ok:
+            return True, "Salvo no Gist (persiste após reboot)."
+        return False, f"Erro ao salvar no Gist ({r.status_code})."
+    LOCAL_PROFILES.write_text(conteudo, encoding="utf-8")
+    return True, "Salvo localmente (pode resetar após reboot)."
+
+
+def img_to_b64(uploaded_file) -> str:
+    img = Image.open(uploaded_file).convert("RGBA")
+    img.thumbnail((256, 256))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def b64_to_bytes(b64_str: str) -> bytes:
+    return base64.b64decode(b64_str.encode("ascii"))
+
 
 # --- Barra lateral ---
 with st.sidebar:
@@ -26,24 +90,75 @@ with st.sidebar:
         placeholder="AIza...",
     ).strip()
 
+    st.header("Perfil por Gmail")
+    gmail_input = normalizar_gmail(
+        st.text_input("Seu Gmail", placeholder="voce@gmail.com")
+    )
+    gmail_permitido = normalizar_gmail(st.secrets.get("GMAIL_PERMITIDO", ""))
+
+    if gmail_permitido and gmail_input and gmail_input != gmail_permitido:
+        st.warning("Esse Gmail não está autorizado a carregar este perfil.")
+        st.stop()
+
+    perfis = carregar_perfis() if gmail_input else {}
+    perfil_atual = perfis.get(gmail_input, {}) if gmail_input else {}
+
+    # Troca de perfil limpa o histórico para não misturar conversas
+    perfil_key = f"{gmail_input}:{perfil_atual.get('bot_name', '')}"
+    if st.session_state.get("perfil_ativo") != perfil_key:
+        st.session_state.perfil_ativo = perfil_key
+        st.session_state.bot_name = perfil_atual.get("bot_name", "Agente de IA")
+        st.session_state.system_instruction = perfil_atual.get(
+            "system_instruction",
+            "Você é um agente útil e direto. Responda em português.",
+        )
+        st.session_state.avatar_b64 = perfil_atual.get("avatar_b64", "")
+
     st.header("Identidade da IA")
-    bot_name = st.text_input("Nome da IA", value=st.session_state.bot_name).strip() or "Agente de IA"
+    bot_name = (
+        st.text_input("Nome da IA", value=st.session_state.bot_name).strip()
+        or "Agente de IA"
+    )
     st.session_state.bot_name = bot_name
 
     uploaded_avatar = st.file_uploader(
-        "Importar foto da IA (arquivos)",
+        "Importar foto da IA",
         type=["png", "jpg", "jpeg", "webp"],
     )
     if uploaded_avatar is not None:
-        img = Image.open(uploaded_avatar).convert("RGBA")
-        img.save(AVATAR_PATH, format="PNG")
-        st.success("Foto salva como avatar da IA!")
+        st.session_state.avatar_b64 = img_to_b64(uploaded_avatar)
+        st.success("Foto carregada. Clique em Salvar para fixar no Gist.")
 
-    if AVATAR_PATH.exists():
-        st.image(str(AVATAR_PATH), caption=f"Avatar de {bot_name}", width=96)
-        if st.button("Remover foto salva", use_container_width=True):
-            AVATAR_PATH.unlink(missing_ok=True)
+    avatar_bytes = (
+        b64_to_bytes(st.session_state.avatar_b64)
+        if st.session_state.get("avatar_b64")
+        else None
+    )
+    if avatar_bytes:
+        st.image(avatar_bytes, caption=f"Avatar de {bot_name}", width=96)
+        if st.button("Remover foto", use_container_width=True):
+            st.session_state.avatar_b64 = ""
             st.rerun()
+
+    system_instruction = st.text_area(
+        "Instrução",
+        value=st.session_state.system_instruction,
+        height=100,
+    )
+    st.session_state.system_instruction = system_instruction
+
+    if st.button("Salvar alterações neste Gmail", use_container_width=True):
+        if not gmail_input:
+            st.error("Digite seu Gmail antes de salvar.")
+        else:
+            perfis = carregar_perfis()
+            perfis[gmail_input] = {
+                "bot_name": bot_name,
+                "system_instruction": system_instruction,
+                "avatar_b64": st.session_state.get("avatar_b64", ""),
+            }
+            ok, msg = salvar_perfis(perfis)
+            (st.success if ok else st.error)(msg)
 
     st.header("Modelo e recursos")
     model_name = st.selectbox(
@@ -59,35 +174,38 @@ with st.sidebar:
     usar_busca = st.toggle("Pesquisar no Google", value=False)
     modo_imagem = st.toggle("Gerar imagem na próxima mensagem", value=False)
 
-    system_instruction = st.text_area(
-        "Instrução",
-        value=f"Você é {bot_name}, um agente útil e direto. Responda em português.",
-        height=100,
-    )
-
     if st.button("Limpar conversa", use_container_width=True):
         st.session_state.messages = []
         st.rerun()
 
 # --- Cabeçalho ---
-avatar_ia = str(AVATAR_PATH) if AVATAR_PATH.exists() else "🤖"
+avatar_chat = avatar_bytes if avatar_bytes else "🤖"
 
 col_img, col_title = st.columns([1, 9], vertical_alignment="center")
 with col_img:
-    if AVATAR_PATH.exists():
-        st.image(avatar_ia, width=64)
+    if avatar_bytes:
+        st.image(avatar_bytes, width=64)
     else:
         st.markdown("### 🤖")
 with col_title:
     st.title(bot_name)
-    st.caption("Dica: ligue 'Gerar imagem' ou digite `/imagem sua ideia` para criar uma imagem.")
+    st.caption(
+        "Digite `/imagem sua ideia` ou ligue 'Gerar imagem' para criar uma imagem."
+    )
 
 # --- Histórico ---
-for msg in st.session_state.messages:
-    avatar = avatar_ia if msg["role"] == "assistant" else None
+for idx, msg in enumerate(st.session_state.messages):
+    avatar = avatar_chat if msg["role"] == "assistant" else None
     with st.chat_message(msg["role"], avatar=avatar):
         if msg.get("type") == "image" and msg.get("image_bytes"):
             st.image(msg["image_bytes"], caption=msg.get("content", ""))
+            st.download_button(
+                "Baixar PNG",
+                data=msg["image_bytes"],
+                file_name=f"imagem_{idx}.png",
+                mime="image/png",
+                key=f"dl_{idx}",
+            )
         else:
             st.markdown(msg["content"])
 
@@ -99,14 +217,18 @@ if prompt:
         st.error("Cole sua Gemini API Key na barra lateral.")
         st.stop()
 
-    st.session_state.messages.append({"role": "user", "type": "text", "content": prompt})
+    st.session_state.messages.append(
+        {"role": "user", "type": "text", "content": prompt}
+    )
     with st.chat_message("user"):
         st.markdown(prompt)
 
     is_img_request = modo_imagem or prompt.lower().startswith("/imagem ")
-    clean_img_prompt = prompt[8:].strip() if prompt.lower().startswith("/imagem ") else prompt
+    clean_img_prompt = (
+        prompt[8:].strip() if prompt.lower().startswith("/imagem ") else prompt
+    )
 
-    with st.chat_message("assistant", avatar=avatar_ia):
+    with st.chat_message("assistant", avatar=avatar_chat):
         with st.spinner("Gerando imagem..." if is_img_request else "Pensando..."):
             try:
                 with genai.Client(api_key=api_key) as client:
@@ -118,14 +240,20 @@ if prompt:
                         )
                         img_bytes = result.generated_images[0].image.image_bytes
                         st.image(img_bytes, caption=clean_img_prompt)
-                        st.session_state.messages.append({
-                            "role": "assistant",
-                            "type": "image",
-                            "content": clean_img_prompt,
-                            "image_bytes": img_bytes,
-                        })
+                        st.session_state.messages.append(
+                            {
+                                "role": "assistant",
+                                "type": "image",
+                                "content": clean_img_prompt,
+                                "image_bytes": img_bytes,
+                            }
+                        )
                     else:
-                        tools = [types.Tool(google_search=types.GoogleSearch())] if usar_busca else None
+                        tools = (
+                            [types.Tool(google_search=types.GoogleSearch())]
+                            if usar_busca
+                            else None
+                        )
                         config = types.GenerateContentConfig(
                             system_instruction=system_instruction,
                             tools=tools,
@@ -145,16 +273,20 @@ if prompt:
                         )
                         reply = response.text or "(Sem resposta.)"
                         st.markdown(reply)
-                        st.session_state.messages.append({
-                            "role": "assistant",
-                            "type": "text",
-                            "content": reply,
-                        })
+                        st.session_state.messages.append(
+                            {
+                                "role": "assistant",
+                                "type": "text",
+                                "content": reply,
+                            }
+                        )
             except Exception as e:
                 err = f"Erro: `{e}`"
                 st.markdown(err)
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "type": "text",
-                    "content": err,
-                })
+                st.session_state.messages.append(
+                    {
+                        "role": "assistant",
+                        "type": "text",
+                        "content": err,
+                    }
+                )
