@@ -81,6 +81,21 @@ def b64_to_bytes(b64_str: str) -> bytes:
     return base64.b64decode(b64_str.encode("ascii"))
 
 
+def extrair_imagem_bytes(response) -> bytes | None:
+    candidates = getattr(response, "candidates", None) or []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            inline = getattr(part, "inline_data", None)
+            if inline and getattr(inline, "data", None):
+                data = inline.data
+                if isinstance(data, bytes):
+                    return data
+                if isinstance(data, str):
+                    return base64.b64decode(data)
+    return None
+
+
 # --- Barra lateral ---
 with st.sidebar:
     st.header("API Key")
@@ -103,7 +118,6 @@ with st.sidebar:
     perfis = carregar_perfis() if gmail_input else {}
     perfil_atual = perfis.get(gmail_input, {}) if gmail_input else {}
 
-    # Troca de perfil limpa o histórico para não misturar conversas
     perfil_key = f"{gmail_input}:{perfil_atual.get('bot_name', '')}"
     if st.session_state.get("perfil_ativo") != perfil_key:
         st.session_state.perfil_ativo = perfil_key
@@ -168,7 +182,7 @@ with st.sidebar:
     )
     image_model = st.selectbox(
         "Modelo de imagem",
-        ["imagen-3.0-generate-002", "imagen-4.0-generate-001"],
+        ["gemini-2.5-flash-image", "gemini-3-pro-image-preview"],
         index=0,
     )
     usar_busca = st.toggle("Pesquisar no Google", value=False)
@@ -233,12 +247,18 @@ if prompt:
             try:
                 with genai.Client(api_key=api_key) as client:
                     if is_img_request:
-                        result = client.models.generate_images(
+                        response = client.models.generate_content(
                             model=image_model,
-                            prompt=clean_img_prompt,
-                            config=types.GenerateImagesConfig(number_of_images=1),
+                            contents=clean_img_prompt,
+                            config=types.GenerateContentConfig(
+                                response_modalities=["IMAGE"],
+                            ),
                         )
-                        img_bytes = result.generated_images[0].image.image_bytes
+                        img_bytes = extrair_imagem_bytes(response)
+                        if not img_bytes:
+                            raise RuntimeError(
+                                "O modelo não retornou bytes de imagem."
+                            )
                         st.image(img_bytes, caption=clean_img_prompt)
                         st.session_state.messages.append(
                             {
