@@ -239,7 +239,6 @@ if "system_instruction_val" not in st.session_state:
 if "gmail_input" not in st.session_state:
     st.session_state["gmail_input"] = ""
 
-# --- Barra lateral ---
 with st.sidebar:
     st.header("API Key")
     api_key = st.text_input(
@@ -286,7 +285,6 @@ with st.sidebar:
     if st.session_state.get("gmail_carregado") != gmail_input:
         aplicar_perfil_na_sessao(gmail_input, perfil_atual)
 
-    # --- Histórico de chats ---
     st.header("Conversas")
     chats = st.session_state["chats"]
     active_chat_id = st.session_state["active_chat_id"]
@@ -382,7 +380,6 @@ with st.sidebar:
                 )
             st.rerun()
 
-    # --- Identidade ---
     st.header("Identidade da IA")
     if "bot_name_input" not in st.session_state:
         st.session_state["bot_name_input"] = st.session_state["bot_name_val"]
@@ -448,7 +445,6 @@ with st.sidebar:
             )
             (st.success if ok else st.error)(msg)
 
-    # --- Modelo e recursos ---
     st.header("Modelo e recursos")
     model_name = st.selectbox(
         "Modelo de texto",
@@ -484,7 +480,6 @@ with st.sidebar:
             use_container_width=True,
         )
 
-# --- Cabeçalho ---
 avatar_chat = avatar_bytes if avatar_bytes else "🤖"
 titulo_ativo = chats[active_chat_id].get("title", "Nova conversa")
 
@@ -500,7 +495,6 @@ with col_title:
         f"**{titulo_ativo}** · Pesquisa no Google e `/prompt sua ideia` para gerar prompt em .txt."
     )
 
-# --- Histórico ---
 for idx, msg in enumerate(st.session_state.messages):
     avatar = avatar_chat if msg["role"] == "assistant" else None
     with st.chat_message(msg["role"], avatar=avatar):
@@ -520,7 +514,6 @@ for idx, msg in enumerate(st.session_state.messages):
                 key=f"txt_hist_{active_chat_id}_{idx}",
             )
 
-# --- Entrada ---
 prompt = st.chat_input(f"Fale com {bot_name}...")
 
 if prompt:
@@ -543,6 +536,6 @@ if prompt:
             try:
                 with genai.Client(api_key=api_key) as client:
                     if is_prompt_cmd:
-                        instrucao_prompt = (
-                            "Converta a ideia do usuário em um prompt detalhado para geradores de imagem externos. "
-                            "Respond
+                        instrucao_prompt = "Converta a ideia do usuário em um prompt detalhado para geradores de imagem externos. Responda em duas linhas claras: EN: <prompt em inglês com estilo, iluminação, composição e sem texto> PT: <resumo curto em português>"
+                        response = client.models.generate_content(
+                            model=mode
