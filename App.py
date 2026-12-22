@@ -7,7 +7,7 @@ import requests
 import streamlit as st
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw
+from PIL import Image
 
 LOCAL_PROFILES = Path("assets/perfis_gmail.json")
 LOCAL_PROFILES.parent.mkdir(exist_ok=True)
@@ -107,42 +107,6 @@ def extrair_imagem_bytes(response) -> bytes | None:
     return None
 
 
-def criar_cartao_prompt_png(prompt_texto: str, motivo: str) -> bytes:
-    img = Image.new("RGB", (960, 540), color=(24, 28, 38))
-    draw = ImageDraw.Draw(img)
-
-    draw.rectangle([32, 32, 928, 508], outline=(99, 179, 237), width=3)
-    draw.text((64, 68), "IMAGEM INDISPONIVEL NA API", fill=(255, 214, 102))
-    draw.text((64, 112), f"Motivo: {motivo[:90]}", fill=(180, 190, 210))
-    draw.text(
-        (64, 170),
-        "Prompt pronto para colar em outro gerador:",
-        fill=(255, 255, 255),
-    )
-
-    linhas = []
-    palavras = prompt_texto.strip().split()
-    atual = ""
-    for p in palavras:
-        teste = f"{atual} {p}".strip()
-        if len(teste) <= 58:
-            atual = teste
-        else:
-            linhas.append(atual)
-            atual = p
-    if atual:
-        linhas.append(atual)
-
-    y = 215
-    for linha in linhas[:7]:
-        draw.text((64, y), linha, fill=(144, 205, 244))
-        y += 36
-
-    buf = BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-
 # --- Barra lateral ---
 with st.sidebar:
     st.header("API Key")
@@ -234,10 +198,6 @@ with st.sidebar:
     )
     usar_busca = st.toggle("Pesquisar no Google", value=False)
     modo_imagem = st.toggle("Gerar imagem na próxima mensagem", value=False)
-    cartao_direto = st.toggle(
-        "Gerar cartão PNG direto (pular cota 0 / 402)",
-        value=False,
-    )
 
     if st.button("Limpar conversa", use_container_width=True):
         st.session_state.messages = []
@@ -255,7 +215,7 @@ with col_img:
 with col_title:
     st.title(bot_name)
     st.caption(
-        "Digite `/imagem sua ideia` ou ligue 'Gerar imagem' para criar uma imagem ou cartão PNG."
+        "Digite `/imagem sua ideia` ou ligue 'Gerar imagem' para criar uma imagem."
     )
 
 # --- Histórico ---
@@ -273,6 +233,14 @@ for idx, msg in enumerate(st.session_state.messages):
             )
         else:
             st.markdown(msg["content"])
+            if msg.get("prompt_txt"):
+                st.download_button(
+                    "Baixar prompt (.txt)",
+                    data=msg["prompt_txt"].encode("utf-8"),
+                    file_name=f"prompt_{idx}.txt",
+                    mime="text/plain",
+                    key=f"txt_hist_{idx}",
+                )
 
 # --- Entrada ---
 prompt = st.chat_input(f"Fale com {bot_name}...")
@@ -283,7 +251,7 @@ if prompt:
         prompt[8:].strip() if prompt.lower().startswith("/imagem ") else prompt
     )
 
-    if not api_key and not (is_img_request and cartao_direto):
+    if not api_key:
         st.error("Cole sua Gemini API Key na barra lateral.")
         st.stop()
 
@@ -296,103 +264,83 @@ if prompt:
     with st.chat_message("assistant", avatar=avatar_chat):
         with st.spinner("Gerando imagem..." if is_img_request else "Pensando..."):
             try:
-                if is_img_request and cartao_direto:
-                    cartao_bytes = criar_cartao_prompt_png(
-                        clean_img_prompt, "Modo cartão direto ativado"
-                    )
-                    legenda = f"{clean_img_prompt} (cartão PNG)"
-                    st.image(cartao_bytes, caption=legenda)
-                    st.download_button(
-                        "Baixar cartão PNG",
-                        data=cartao_bytes,
-                        file_name="prompt_imagem.png",
-                        mime="image/png",
-                        key=f"dl_direct_{len(st.session_state.messages)}",
-                    )
-                    st.session_state.messages.append(
-                        {
-                            "role": "assistant",
-                            "type": "image",
-                            "content": legenda,
-                            "image_bytes": cartao_bytes,
-                        }
-                    )
-                else:
-                    with genai.Client(api_key=api_key) as client:
-                        if is_img_request:
-                            response = client.models.generate_content(
-                                model=image_model,
-                                contents=clean_img_prompt,
-                                config=types.GenerateContentConfig(
-                                    response_modalities=["IMAGE"],
-                                ),
+                with genai.Client(api_key=api_key) as client:
+                    if is_img_request:
+                        response = client.models.generate_content(
+                            model=image_model,
+                            contents=clean_img_prompt,
+                            config=types.GenerateContentConfig(
+                                response_modalities=["IMAGE"],
+                            ),
+                        )
+                        img_bytes = extrair_imagem_bytes(response)
+                        if not img_bytes:
+                            raise RuntimeError(
+                                "O modelo não retornou bytes de imagem."
                             )
-                            img_bytes = extrair_imagem_bytes(response)
-                            if not img_bytes:
-                                raise RuntimeError(
-                                    "O modelo não retornou bytes de imagem."
-                                )
-                            st.image(img_bytes, caption=clean_img_prompt)
-                            st.session_state.messages.append(
-                                {
-                                    "role": "assistant",
-                                    "type": "image",
-                                    "content": clean_img_prompt,
-                                    "image_bytes": img_bytes,
-                                }
+                        st.image(img_bytes, caption=clean_img_prompt)
+                        st.session_state.messages.append(
+                            {
+                                "role": "assistant",
+                                "type": "image",
+                                "content": clean_img_prompt,
+                                "image_bytes": img_bytes,
+                            }
+                        )
+                    else:
+                        tools = (
+                            [types.Tool(google_search=types.GoogleSearch())]
+                            if usar_busca
+                            else None
+                        )
+                        config = types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            tools=tools,
+                        )
+                        contents = [
+                            types.Content(
+                                role="user" if m["role"] == "user" else "model",
+                                parts=[types.Part.from_text(text=m["content"])],
                             )
-                        else:
-                            tools = (
-                                [types.Tool(google_search=types.GoogleSearch())]
-                                if usar_busca
-                                else None
-                            )
-                            config = types.GenerateContentConfig(
-                                system_instruction=system_instruction,
-                                tools=tools,
-                            )
-                            contents = [
-                                types.Content(
-                                    role="user" if m["role"] == "user" else "model",
-                                    parts=[types.Part.from_text(text=m["content"])],
-                                )
-                                for m in st.session_state.messages
-                                if m.get("type", "text") == "text"
-                            ]
-                            response = client.models.generate_content(
-                                model=model_name,
-                                contents=contents,
-                                config=config,
-                            )
-                            reply = response.text or "(Sem resposta.)"
-                            st.markdown(reply)
-                            st.session_state.messages.append(
-                                {
-                                    "role": "assistant",
-                                    "type": "text",
-                                    "content": reply,
-                                }
-                            )
+                            for m in st.session_state.messages
+                            if m.get("type", "text") == "text"
+                        ]
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=contents,
+                            config=config,
+                        )
+                        reply = response.text or "(Sem resposta.)"
+                        st.markdown(reply)
+                        st.session_state.messages.append(
+                            {
+                                "role": "assistant",
+                                "type": "text",
+                                "content": reply,
+                            }
+                        )
             except Exception as e:
                 msg_err = str(e)
                 if is_img_request and ("limit: 0" in msg_err or "429" in msg_err):
-                    motivo = "Gemini sem cota (limit: 0); fallback externo 402"
-                    cartao_bytes = criar_cartao_prompt_png(clean_img_prompt, motivo)
-                    legenda = f"Sem cota de imagem — cartão do prompt: {clean_img_prompt}"
-                    st.image(cartao_bytes, caption=legenda)
+                    err = (
+                        "Não deu para gerar a imagem agora: o Gemini está sem cota "
+                        "de imagem (`limit: 0`) e o fallback externo não está disponível.\n\n"
+                        f"**Prompt pronto para usar em outro lugar:** `{clean_img_prompt}`"
+                    )
+                    st.warning(err)
                     st.download_button(
-                        "Baixar cartão PNG",
-                        data=cartao_bytes,
-                        file_name="prompt_imagem.png",
-                        mime="image/png",
-                        key=f"dl_fb_{len(st.session_state.messages)}",
+                        "Baixar prompt (.txt)",
+                        data=clean_img_prompt.encode("utf-8"),
+                        file_name=f"prompt_{len(st.session_state.messages)}.txt",
+                        mime="text/plain",
+                        key=f"txt_now_{len(st.session_state.messages)}",
                     )
                     st.session_state.messages.append(
                         {
                             "role": "assistant",
-                            "type": "image",
-                            "content": legenda,
-                            "image_bytes": cartao_bytes,
+                            "type": "text",
+                            "content": err,
+                            "prompt_txt": clean_img_prompt,
                         }
                     )
                 else:
