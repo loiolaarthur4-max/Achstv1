@@ -11,6 +11,7 @@ from PIL import Image
 
 LOCAL_PROFILES = Path("assets/perfis_gmail.json")
 LOCAL_PROFILES.parent.mkdir(exist_ok=True)
+GIST_FILENAME = "perfis_gmail.json"
 
 st.set_page_config(page_title="Agente de IA", page_icon="🤖", layout="wide")
 
@@ -23,8 +24,8 @@ def normalizar_gmail(email: str) -> str:
 
 
 def carregar_perfis() -> dict:
-    gist_id = st.secrets.get("GIST_ID", "")
-    token = st.secrets.get("GITHUB_TOKEN", "")
+    gist_id = str(st.secrets.get("GIST_ID", "")).strip()
+    token = str(st.secrets.get("GITHUB_TOKEN", "")).strip()
     if gist_id and token:
         try:
             r = requests.get(
@@ -35,14 +36,22 @@ def carregar_perfis() -> dict:
                 },
                 timeout=15,
             )
-            if r.ok:
-                files = r.json().get("files", {})
-                first = next(iter(files.values()), None)
-                if first and first.get("content"):
-                    return json.loads(first["content"])
-        except Exception:
+            if not r.ok:
+                st.session_state["gist_aviso"] = (
+                    f"Falha ao ler Gist ({r.status_code}): {r.text[:160]}"
+                )
+                return {}
+            st.session_state["gist_aviso"] = ""
+            files = r.json().get("files", {})
+            alvo = files.get(GIST_FILENAME) or next(iter(files.values()), None)
+            if alvo and alvo.get("content"):
+                return json.loads(alvo["content"])
             return {}
-        return {}
+        except Exception as e:
+            st.session_state["gist_aviso"] = f"Erro ao ler Gist: {e}"
+            return {}
+
+    st.session_state["gist_aviso"] = ""
     if LOCAL_PROFILES.exists():
         return json.loads(LOCAL_PROFILES.read_text(encoding="utf-8"))
     return {}
@@ -50,8 +59,8 @@ def carregar_perfis() -> dict:
 
 def salvar_perfis(perfis: dict) -> tuple[bool, str]:
     conteudo = json.dumps(perfis, ensure_ascii=False, indent=2)
-    gist_id = st.secrets.get("GIST_ID", "")
-    token = st.secrets.get("GITHUB_TOKEN", "")
+    gist_id = str(st.secrets.get("GIST_ID", "")).strip()
+    token = str(st.secrets.get("GITHUB_TOKEN", "")).strip()
     if gist_id and token:
         r = requests.patch(
             f"https://api.github.com/gists/{gist_id}",
@@ -59,12 +68,14 @@ def salvar_perfis(perfis: dict) -> tuple[bool, str]:
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
             },
-            json={"files": {"perfis_gmail.json": {"content": conteudo}}},
+            json={"files": {GIST_FILENAME: {"content": conteudo}}},
             timeout=15,
         )
         if r.ok:
+            st.session_state["gist_aviso"] = ""
             return True, "Salvo no Gist (persiste após reboot)."
-        return False, f"Erro ao salvar no Gist ({r.status_code})."
+        return False, f"Erro ao salvar no Gist ({r.status_code}): {r.text[:160]}"
+
     LOCAL_PROFILES.write_text(conteudo, encoding="utf-8")
     return True, "Salvo localmente (pode resetar após reboot)."
 
@@ -109,69 +120,70 @@ with st.sidebar:
     gmail_input = normalizar_gmail(
         st.text_input("Seu Gmail", placeholder="voce@gmail.com")
     )
-    gmail_permitido = normalizar_gmail(st.secrets.get("GMAIL_PERMITIDO", ""))
+    gmail_permitido = normalizar_gmail(str(st.secrets.get("GMAIL_PERMITIDO", "")))
 
     if gmail_permitido and gmail_input and gmail_input != gmail_permitido:
         st.warning("Esse Gmail não está autorizado a carregar este perfil.")
         st.stop()
 
     perfis = carregar_perfis() if gmail_input else {}
+    if st.session_state.get("gist_aviso"):
+        st.warning(st.session_state["gist_aviso"])
+
     perfil_atual = perfis.get(gmail_input, {}) if gmail_input else {}
 
-    perfil_key = f"{gmail_input}:{perfil_atual.get('bot_name', '')}"
-    if st.session_state.get("perfil_ativo") != perfil_key:
-        st.session_state.perfil_ativo = perfil_key
-        st.session_state.bot_name = perfil_atual.get("bot_name", "Agente de IA")
-        st.session_state.system_instruction = perfil_atual.get(
+    # Carrega o perfil sempre que o Gmail muda ou ainda não foi carregado nesta sessão
+    if st.session_state.get("gmail_carregado") != gmail_input:
+        st.session_state["gmail_carregado"] = gmail_input
+        st.session_state["bot_name"] = perfil_atual.get("bot_name", "Agente de IA")
+        st.session_state["system_instruction"] = perfil_atual.get(
             "system_instruction",
             "Você é um agente útil e direto. Responda em português.",
         )
-        st.session_state.avatar_b64 = perfil_atual.get("avatar_b64", "")
+        st.session_state["avatar_b64"] = perfil_atual.get("avatar_b64", "")
+        st.session_state["messages"] = []
 
     st.header("Identidade da IA")
     bot_name = (
-        st.text_input("Nome da IA", value=st.session_state.bot_name).strip()
-        or "Agente de IA"
+        st.text_input("Nome da IA", key="bot_name").strip() or "Agente de IA"
     )
-    st.session_state.bot_name = bot_name
 
     uploaded_avatar = st.file_uploader(
         "Importar foto da IA",
         type=["png", "jpg", "jpeg", "webp"],
     )
     if uploaded_avatar is not None:
-        st.session_state.avatar_b64 = img_to_b64(uploaded_avatar)
+        st.session_state["avatar_b64"] = img_to_b64(uploaded_avatar)
         st.success("Foto carregada. Clique em Salvar para fixar no Gist.")
 
     avatar_bytes = (
-        b64_to_bytes(st.session_state.avatar_b64)
+        b64_to_bytes(st.session_state["avatar_b64"])
         if st.session_state.get("avatar_b64")
         else None
     )
     if avatar_bytes:
         st.image(avatar_bytes, caption=f"Avatar de {bot_name}", width=96)
         if st.button("Remover foto", use_container_width=True):
-            st.session_state.avatar_b64 = ""
+            st.session_state["avatar_b64"] = ""
             st.rerun()
 
     system_instruction = st.text_area(
         "Instrução",
-        value=st.session_state.system_instruction,
+        key="system_instruction",
         height=100,
     )
-    st.session_state.system_instruction = system_instruction
 
     if st.button("Salvar alterações neste Gmail", use_container_width=True):
         if not gmail_input:
             st.error("Digite seu Gmail antes de salvar.")
         else:
-            perfis = carregar_perfis()
-            perfis[gmail_input] = {
+            perfis_atuais = carregar_perfis()
+            perfis_atuais[gmail_input] = {
                 "bot_name": bot_name,
                 "system_instruction": system_instruction,
                 "avatar_b64": st.session_state.get("avatar_b64", ""),
             }
-            ok, msg = salvar_perfis(perfis)
+            ok, msg = salvar_perfis(perfis_atuais)
             (st.success if ok else st.error)(msg)
 
     st.header("Modelo e recursos")
@@ -301,7 +313,14 @@ if prompt:
                             }
                         )
             except Exception as e:
-                err = f"Erro: `{e}`"
+                msg_err = str(e)
+                if "limit: 0" in msg_err and "image" in msg_err.lower():
+                    err = (
+                        "A geração de imagem pela API está com **cota gratuita zerada (`limit: 0`)** "
+                        "neste projeto. O chat de texto continua normal."
+                    )
+                else:
+                    err = f"Erro: `{e}`"
                 st.markdown(err)
                 st.session_state.messages.append(
                     {
