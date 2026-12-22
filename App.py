@@ -536,6 +536,9 @@ if prompt:
             try:
                 with genai.Client(api_key=api_key) as client:
                     if is_prompt_cmd:
-                        instrucao_prompt = "Converta a ideia do usuário em um prompt detalhado para geradores de imagem externos. Responda em duas linhas claras: EN: <prompt em inglês com estilo, iluminação, composição e sem texto> PT: <resumo curto em português>"
+                        instrucao_prompt = (
+                            "Converta a ideia do usuário em um prompt detalhado para geradores de imagem externos. "
+                            "Responda em duas linhas claras: EN: <prompt em inglês> PT: <resumo em português>"
+                        )
                         response = client.models.generate_content(
-                            model=mode
+    
