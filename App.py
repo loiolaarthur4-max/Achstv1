@@ -1,5 +1,6 @@
 import base64
 import json
+import urllib.parse
 from io import BytesIO
 from pathlib import Path
 
@@ -107,6 +108,18 @@ def extrair_imagem_bytes(response) -> bytes | None:
     return None
 
 
+def gerar_imagem_fallback(prompt_texto: str) -> bytes | None:
+    encoded = urllib.parse.quote(prompt_texto.strip())
+    url = f"https://image.pollinations.ai/prompt/{encoded}?nologo=true"
+    try:
+        r = requests.get(url, timeout=35)
+        if r.ok and r.content:
+            return r.content
+    except Exception:
+        return None
+    return None
+
+
 # --- Barra lateral ---
 with st.sidebar:
     st.header("API Key")
@@ -191,19 +204,17 @@ with st.sidebar:
         ["gemini-3.5-flash-lite", "gemini-2.5-flash"],
         index=0,
     )
-    image_model_preset = st.selectbox(
-        "Modelo de imagem (presets)",
+    image_model = st.selectbox(
+        "Modelo de imagem",
         ["gemini-2.5-flash-image", "gemini-3-pro-image-preview"],
         index=0,
     )
-    image_model_custom = st.text_input(
-        "Modelo de imagem personalizado (opcional)",
-        placeholder="Ex.: cole aqui o ID exato do painel",
-    ).strip()
-    image_model = image_model_custom or image_model_preset
-
     usar_busca = st.toggle("Pesquisar no Google", value=False)
     modo_imagem = st.toggle("Gerar imagem na próxima mensagem", value=False)
+    forcar_fallback = st.toggle(
+        "Usar gerador externo direto (pular cota 0)",
+        value=False,
+    )
 
     if st.button("Limpar conversa", use_container_width=True):
         st.session_state.messages = []
@@ -221,7 +232,7 @@ with col_img:
 with col_title:
     st.title(bot_name)
     st.caption(
-        f"Modelo de imagem ativo: `{image_model}` · Digite `/imagem sua ideia` ou ligue 'Gerar imagem'."
+        "Digite `/imagem sua ideia` ou ligue 'Gerar imagem' para criar uma imagem e baixar em PNG."
     )
 
 # --- Histórico ---
@@ -244,7 +255,12 @@ for idx, msg in enumerate(st.session_state.messages):
 prompt = st.chat_input(f"Fale com {bot_name}...")
 
 if prompt:
-    if not api_key:
+    is_img_request = modo_imagem or prompt.lower().startswith("/imagem ")
+    clean_img_prompt = (
+        prompt[8:].strip() if prompt.lower().startswith("/imagem ") else prompt
+    )
+
+    if not api_key and not (is_img_request and forcar_fallback):
         st.error("Cole sua Gemini API Key na barra lateral.")
         st.stop()
 
@@ -254,84 +270,109 @@ if prompt:
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    is_img_request = modo_imagem or prompt.lower().startswith("/imagem ")
-    clean_img_prompt = (
-        prompt[8:].strip() if prompt.lower().startswith("/imagem ") else prompt
-    )
-    modelo_usado = image_model if is_img_request else model_name
-
     with st.chat_message("assistant", avatar=avatar_chat):
         with st.spinner("Gerando imagem..." if is_img_request else "Pensando..."):
             try:
-                with genai.Client(api_key=api_key) as client:
-                    if is_img_request:
-                        response = client.models.generate_content(
-                            model=image_model,
-                            contents=clean_img_prompt,
-                            config=types.GenerateContentConfig(
-                                response_modalities=["IMAGE"],
-                            ),
+                if is_img_request and forcar_fallback:
+                    img_bytes = gerar_imagem_fallback(clean_img_prompt)
+                    if not img_bytes:
+                        raise RuntimeError(
+                            "O gerador externo não respondeu agora."
                         )
-                        img_bytes = extrair_imagem_bytes(response)
-                        if not img_bytes:
-                            raise RuntimeError(
-                                "O modelo não retornou bytes de imagem."
+                    legenda = f"{clean_img_prompt} (gerador externo)"
+                    st.image(img_bytes, caption=legenda)
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "type": "image",
+                            "content": legenda,
+                            "image_bytes": img_bytes,
+                        }
+                    )
+                else:
+                    with genai.Client(api_key=api_key) as client:
+                        if is_img_request:
+                            response = client.models.generate_content(
+                                model=image_model,
+                                contents=clean_img_prompt,
+                                config=types.GenerateContentConfig(
+                                    response_modalities=["IMAGE"],
+                                ),
                             )
-                        st.image(img_bytes, caption=clean_img_prompt)
+                            img_bytes = extrair_imagem_bytes(response)
+                            if not img_bytes:
+                                raise RuntimeError(
+                                    "O modelo não retornou bytes de imagem."
+                                )
+                            st.image(img_bytes, caption=clean_img_prompt)
+                            st.session_state.messages.append(
+                                {
+                                    "role": "assistant",
+                                    "type": "image",
+                                    "content": clean_img_prompt,
+                                    "image_bytes": img_bytes,
+                                }
+                            )
+                        else:
+                            tools = (
+                                [types.Tool(google_search=types.GoogleSearch())]
+                                if usar_busca
+                                else None
+                            )
+                            config = types.GenerateContentConfig(
+                                system_instruction=system_instruction,
+                                tools=tools,
+                            )
+                            contents = [
+                                types.Content(
+                                    role="user" if m["role"] == "user" else "model",
+                                    parts=[types.Part.from_text(text=m["content"])],
+                                )
+                                for m in st.session_state.messages
+                                if m.get("type", "text") == "text"
+                            ]
+                            response = client.models.generate_content(
+                                model=model_name,
+                                contents=contents,
+                                config=config,
+                            )
+                            reply = response.text or "(Sem resposta.)"
+                            st.markdown(reply)
+                            st.session_state.messages.append(
+                                {
+                                    "role": "assistant",
+                                    "type": "text",
+                                    "content": reply,
+                                }
+                            )
+            except Exception as e:
+                msg_err = str(e)
+                if is_img_request and ("limit: 0" in msg_err or "429" in msg_err):
+                    img_bytes = gerar_imagem_fallback(clean_img_prompt)
+                    if img_bytes:
+                        legenda = f"{clean_img_prompt} (via fallback externo)"
+                        st.image(img_bytes, caption=legenda)
                         st.session_state.messages.append(
                             {
                                 "role": "assistant",
                                 "type": "image",
-                                "content": clean_img_prompt,
+                                "content": legenda,
                                 "image_bytes": img_bytes,
                             }
                         )
                     else:
-                        tools = (
-                            [types.Tool(google_search=types.GoogleSearch())]
-                            if usar_busca
-                            else None
+                        err = (
+                            f"Gemini (`{image_model}`) sem cota (`limit: 0`) e o "
+                            "fallback externo não respondeu agora."
                         )
-                        config = types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            tools=tools,
-                        )
-                        contents = [
-                            types.Content(
-                                role="user" if m["role"] == "user" else "model",
-                                parts=[types.Part.from_text(text=m["content"])],
-                            )
-                            for m in st.session_state.messages
-                            if m.get("type", "text") == "text"
-                        ]
-                        response = client.models.generate_content(
-                            model=model_name,
-                            contents=contents,
-                            config=config,
-                        )
-                        reply = response.text or "(Sem resposta.)"
-                        st.markdown(reply)
+                        st.markdown(err)
                         st.session_state.messages.append(
-                            {
-                                "role": "assistant",
-                                "type": "text",
-                                "content": reply,
-                            }
+                            {"role": "assistant", "type": "text", "content": err}
                         )
-            except Exception as e:
-                msg_err = str(e)
-                if is_img_request and "limit: 0" in msg_err:
-                    err = (
-                        f"O modelo **`{modelo_usado}`** retornou cota zerada (`limit: 0`) "
-                        "neste projeto. Confira se o ID digitado bate exatamente com o do painel."
-                    )
                 else:
-                    err = f"Erro (`{modelo_usado}`): `{e}`"
-                st.markdown(err)
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant",
-                        "type": "text",
-                        "content": err,
-                    }
-                )
+                    err = f"Erro: `{e}`"
+                    st.markdown(err)
+                    st.session_state.messages.append(
+                        {"role": "assistant", "type": "text", "content": err}
+                    )
+
