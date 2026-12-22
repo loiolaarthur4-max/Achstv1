@@ -202,10 +202,10 @@ def persistir_estado_gmail(
     notas: str = "",
 ) -> tuple[bool, str]:
     perfis_atuais = carregar_perfis()
-    hist_limpo = []
-    for m in messages[-MAX_HISTORICO_GIST:]:
-        copia = {k: v for k, v in m.items() if k != "attachment_bytes"}
-        hist_limpo.append(copia)
+    hist_limpo = [
+        {k: v for k, v in m.items() if k != "attachment_bytes"}
+        for m in messages[-MAX_HISTORICO_GIST:]
+    ]
     perfis_atuais[email] = {
         "bot_name": bot_name,
         "system_instruction": system_instruction,
@@ -328,7 +328,6 @@ def executar_turno_ia(
         }
 
 
-# --- Barra lateral ---
 with st.sidebar:
     st.header("API Key")
     api_key = st.text_input(
@@ -499,7 +498,6 @@ with st.sidebar:
             use_container_width=True,
         )
 
-# --- Cabeçalho ---
 avatar_chat = avatar_bytes if avatar_bytes else "🤖"
 
 col_img, col_title = st.columns([1, 9], vertical_alignment="center")
@@ -514,14 +512,12 @@ with col_title:
         "Comandos: `/prompt`, `/resumir`, `/traduzir`, `/corrigir` · Pesquisa no Google · Upload de arquivos."
     )
 
-# --- Anexo no chat ---
 anexo_chat = st.file_uploader(
     "Anexar arquivo ou imagem para analisar",
     type=["txt", "md", "csv", "json", "py", "pdf", "png", "jpg", "jpeg", "webp"],
     key="anexo_chat",
 )
 
-# --- Botão Regenerar última resposta ---
 pode_regenerar = (
     len(st.session_state.messages) >= 2
     and st.session_state.messages[-1].get("role") == "assistant"
@@ -556,4 +552,9 @@ if pode_regenerar:
                             st.session_state.get("avatar_b64", ""),
                             st.session_state.messages,
                             notas_rapidas,
-               
+                        )
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Erro ao regenerar: `{e}`")
+
+for
