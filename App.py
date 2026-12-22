@@ -1,5 +1,6 @@
 import base64
 import json
+import time
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -119,6 +120,38 @@ def extrair_fontes_busca(response) -> list[str]:
     return fontes
 
 
+def gerar_com_retry_e_fallback(
+    client: genai.Client,
+    model_name: str,
+    contents,
+    config: types.GenerateContentConfig,
+):
+    alternativo = (
+        "gemini-2.5-flash"
+        if model_name != "gemini-2.5-flash"
+        else "gemini-3.5-flash-lite"
+    )
+    modelos = [model_name, model_name, alternativo, alternativo]
+
+    ultimo_erro = None
+    for idx, modelo_atual in enumerate(modelos):
+        try:
+            resp = client.models.generate_content(
+                model=modelo_atual,
+                contents=contents,
+                config=config,
+            )
+            return resp, modelo_atual
+        except Exception as e:
+            ultimo_erro = e
+            msg = str(e)
+            if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
+                time.sleep(1.0 + idx * 0.5)
+                continue
+            raise
+    raise ultimo_erro
+
+
 def montar_exportacao(bot_name: str, gmail: str, messages: list[dict]) -> str:
     linhas = [
         f"# Conversa com {bot_name}",
@@ -193,7 +226,6 @@ with st.sidebar:
     if st.session_state.get("gist_aviso"):
         st.warning(st.session_state["gist_aviso"])
 
-    # Troca rápida entre perfis já salvos
     if not gmail_input:
         perfis_disponiveis = carregar_perfis()
         if perfis_disponiveis:
@@ -343,6 +375,8 @@ for idx, msg in enumerate(st.session_state.messages):
     avatar = avatar_chat if msg["role"] == "assistant" else None
     with st.chat_message(msg["role"], avatar=avatar):
         st.markdown(msg["content"])
+        if msg.get("fallback_model"):
+            st.caption(f"⚡ Fallback automático: `{msg['fallback_model']}`")
         if msg.get("used_search"):
             st.caption("🔎 Resposta com Pesquisa no Google")
         if msg.get("sources"):
@@ -384,8 +418,9 @@ if prompt:
                             "EN: <prompt em inglês com estilo, iluminação, composição e sem texto> "
                             "PT: <resumo curto em português>"
                         )
-                        response = client.models.generate_content(
-                            model=model_name,
+                        response, modelo_usado = gerar_com_retry_e_fallback(
+                            client=client,
+                            model_name=model_name,
                             contents=ideia_prompt,
                             config=types.GenerateContentConfig(
                                 system_instruction=instrucao_prompt,
@@ -397,6 +432,8 @@ if prompt:
                             f"```\n{prompt_gerado}\n```"
                         )
                         st.markdown(reply)
+                        if modelo_usado != model_name:
+                            st.caption(f"⚡ Fallback automático: `{modelo_usado}`")
                         st.download_button(
                             "Baixar prompt (.txt)",
                             data=prompt_gerado.encode("utf-8"),
@@ -409,6 +446,9 @@ if prompt:
                                 "role": "assistant",
                                 "content": reply,
                                 "prompt_txt": prompt_gerado,
+                                "fallback_model": (
+                                    modelo_usado if modelo_usado != model_name else None
+                                ),
                             }
                         )
                     else:
@@ -428,8 +468,9 @@ if prompt:
                             )
                             for m in st.session_state.messages
                         ]
-                        response = client.models.generate_content(
-                            model=model_name,
+                        response, modelo_usado = gerar_com_retry_e_fallback(
+                            client=client,
+                            model_name=model_name,
                             contents=contents,
                             config=config,
                         )
@@ -437,6 +478,8 @@ if prompt:
                         fontes = extrair_fontes_busca(response) if usar_busca else []
 
                         st.markdown(reply)
+                        if modelo_usado != model_name:
+                            st.caption(f"⚡ Fallback automático: `{modelo_usado}`")
                         if usar_busca:
                             st.caption("🔎 Resposta com Pesquisa no Google")
                         if fontes:
@@ -450,6 +493,9 @@ if prompt:
                                 "content": reply,
                                 "used_search": usar_busca,
                                 "sources": fontes,
+                                "fallback_model": (
+                                    modelo_usado if modelo_usado != model_name else None
+                                ),
                             }
                         )
             except Exception as e:
