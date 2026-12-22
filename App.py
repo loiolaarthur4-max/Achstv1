@@ -52,7 +52,6 @@ def normalizar_chats_perfil(perfil: dict) -> tuple[str, dict]:
             active_id = next(iter(chats.keys()))
         return active_id, chats
 
-    # Migração automática do formato antigo (history único)
     hist_antigo = perfil.get("history", [])
     cid = "chat_inicial"
     if isinstance(hist_antigo, list) and hist_antigo:
@@ -211,11 +210,15 @@ def montar_exportacao(
 
 def aplicar_perfil_na_sessao(email: str, perfil: dict) -> None:
     st.session_state["gmail_carregado"] = email
-    st.session_state["bot_name"] = perfil.get("bot_name", "Agente de IA")
-    st.session_state["system_instruction"] = perfil.get(
+    bot_nome = perfil.get("bot_name", "Agente de IA")
+    instrucao = perfil.get(
         "system_instruction",
         "Você é um agente útil e direto. Responda em português.",
     )
+    st.session_state["bot_name_val"] = bot_nome
+    st.session_state["system_instruction_val"] = instrucao
+    st.session_state["bot_name_input"] = bot_nome
+    st.session_state["system_instruction_input"] = instrucao
     st.session_state["avatar_b64"] = perfil.get("avatar_b64", "")
     active_id, chats = normalizar_chats_perfil(perfil)
     st.session_state["chats"] = chats
@@ -227,7 +230,14 @@ if "chats" not in st.session_state:
     st.session_state["chats"] = {"chat_inicial": criar_chat_vazio()}
     st.session_state["active_chat_id"] = "chat_inicial"
     st.session_state["messages"] = []
-
+if "bot_name_val" not in st.session_state:
+    st.session_state["bot_name_val"] = "Agente de IA"
+if "system_instruction_val" not in st.session_state:
+    st.session_state["system_instruction_val"] = (
+        "Você é um agente útil e direto. Responda em português."
+    )
+if "gmail_input" not in st.session_state:
+    st.session_state["gmail_input"] = ""
 
 # --- Barra lateral ---
 with st.sidebar:
@@ -239,9 +249,6 @@ with st.sidebar:
     ).strip()
 
     st.header("Perfil por Gmail")
-    if "gmail_input" not in st.session_state:
-        st.session_state["gmail_input"] = ""
-
     gmail_input = normalizar_gmail(
         st.text_input("Seu Gmail", key="gmail_input", placeholder="voce@gmail.com")
     )
@@ -298,8 +305,8 @@ with st.sidebar:
             if gmail_input:
                 persistir_estado_gmail(
                     gmail_input,
-                    st.session_state.get("bot_name", "Agente de IA"),
-                    st.session_state.get("system_instruction", ""),
+                    st.session_state["bot_name_val"],
+                    st.session_state["system_instruction_val"],
                     st.session_state.get("avatar_b64", ""),
                     novo_id,
                     chats,
@@ -323,7 +330,9 @@ with st.sidebar:
         "Selecione uma conversa",
         ids_ordenados,
         index=ids_ordenados.index(active_chat_id),
-        format_func=lambda cid: f"{chats[cid].get('title', 'Conversa')} ({len(chats[cid].get('messages', []))})",
+        format_func=lambda cid: (
+            f"{chats[cid].get('title', 'Conversa')} ({len(chats[cid].get('messages', []))})"
+        ),
     )
     if chat_escolhido != active_chat_id:
         st.session_state["active_chat_id"] = chat_escolhido
@@ -345,8 +354,8 @@ with st.sidebar:
                 if gmail_input:
                     persistir_estado_gmail(
                         gmail_input,
-                        st.session_state.get("bot_name", "Agente de IA"),
-                        st.session_state.get("system_instruction", ""),
+                        st.session_state["bot_name_val"],
+                        st.session_state["system_instruction_val"],
                         st.session_state.get("avatar_b64", ""),
                         active_chat_id,
                         chats,
@@ -365,8 +374,8 @@ with st.sidebar:
             if gmail_input:
                 persistir_estado_gmail(
                     gmail_input,
-                    st.session_state.get("bot_name", "Agente de IA"),
-                    st.session_state.get("system_instruction", ""),
+                    st.session_state["bot_name_val"],
+                    st.session_state["system_instruction_val"],
                     st.session_state.get("avatar_b64", ""),
                     st.session_state["active_chat_id"],
                     chats,
@@ -375,9 +384,12 @@ with st.sidebar:
 
     # --- Identidade ---
     st.header("Identidade da IA")
+    if "bot_name_input" not in st.session_state:
+        st.session_state["bot_name_input"] = st.session_state["bot_name_val"]
     bot_name = (
-        st.text_input("Nome da IA", key="bot_name").strip() or "Agente de IA"
+        st.text_input("Nome da IA", key="bot_name_input").strip() or "Agente de IA"
     )
+    st.session_state["bot_name_val"] = bot_name
 
     uploaded_avatar = st.file_uploader(
         "Importar foto da IA",
@@ -405,14 +417,21 @@ with st.sidebar:
     )
     if preset_escolhido != "Personalizado (manter atual)":
         if st.button("Aplicar preset", use_container_width=True):
-            st.session_state["system_instruction"] = PRESETS_INSTRUCAO[preset_escolhido]
+            novo_preset = PRESETS_INSTRUCAO[preset_escolhido]
+            st.session_state["system_instruction_val"] = novo_preset
+            st.session_state["system_instruction_input"] = novo_preset
             st.rerun()
 
+    if "system_instruction_input" not in st.session_state:
+        st.session_state["system_instruction_input"] = st.session_state[
+            "system_instruction_val"
+        ]
     system_instruction = st.text_area(
         "Instrução",
-        key="system_instruction",
+        key="system_instruction_input",
         height=100,
     )
+    st.session_state["system_instruction_val"] = system_instruction
 
     if st.button("Salvar perfil e conversas", use_container_width=True):
         if not gmail_input:
@@ -526,20 +545,4 @@ if prompt:
                     if is_prompt_cmd:
                         instrucao_prompt = (
                             "Converta a ideia do usuário em um prompt detalhado para geradores de imagem externos. "
-                            "Responda em duas linhas claras: "
-                            "EN: <prompt em inglês com estilo, iluminação, composição e sem texto> "
-                            "PT: <resumo curto em português>"
-                        )
-                        response = client.models.generate_content(
-                            model=model_name,
-                            contents=ideia_prompt,
-                            config=types.GenerateContentConfig(
-                                system_instruction=instrucao_prompt,
-                            ),
-                        )
-                        prompt_gerado = (response.text or ideia_prompt).strip()
-                        reply = (
-                            "Prompt pronto para colar em outro gerador:\n\n"
-                            f"```\n{prompt_gerado}\n```"
-                        )
-                        st.markdown(re
+                            "Respond
