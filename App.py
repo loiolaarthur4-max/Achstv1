@@ -469,4 +469,3 @@ if prompt:
         )
         if not ok:
             st.toast(msg_save)
-E d
