@@ -1,5 +1,6 @@
 import base64
 import json
+import uuid
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -13,7 +14,8 @@ from PIL import Image
 LOCAL_PROFILES = Path("assets/perfis_gmail.json")
 LOCAL_PROFILES.parent.mkdir(exist_ok=True)
 GIST_FILENAME = "perfis_gmail.json"
-MAX_HISTORICO_GIST = 40
+MAX_CHATS_GIST = 15
+MAX_MSGS_POR_CHAT = 40
 
 PRESETS_INSTRUCAO = {
     "Personalizado (manter atual)": None,
@@ -25,12 +27,41 @@ PRESETS_INSTRUCAO = {
 
 st.set_page_config(page_title="Agente de IA", page_icon="🤖", layout="wide")
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+
+def agora_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 def normalizar_gmail(email: str) -> str:
     return email.strip().lower()
+
+
+def criar_chat_vazio(titulo: str = "Nova conversa") -> dict:
+    return {
+        "title": titulo,
+        "updated_at": agora_str(),
+        "messages": [],
+    }
+
+
+def normalizar_chats_perfil(perfil: dict) -> tuple[str, dict]:
+    chats = perfil.get("chats")
+    if isinstance(chats, dict) and chats:
+        active_id = perfil.get("active_chat_id")
+        if active_id not in chats:
+            active_id = next(iter(chats.keys()))
+        return active_id, chats
+
+    # Migração automática do formato antigo (history único)
+    hist_antigo = perfil.get("history", [])
+    cid = "chat_inicial"
+    if isinstance(hist_antigo, list) and hist_antigo:
+        titulo = str(hist_antigo[0].get("content", "Conversa 1"))[:32] or "Conversa 1"
+        msgs = hist_antigo[-MAX_MSGS_POR_CHAT:]
+    else:
+        titulo = "Nova conversa"
+        msgs = []
+    return cid, {cid: {"title": titulo, "updated_at": agora_str(), "messages": msgs}}
 
 
 def carregar_perfis() -> dict:
@@ -85,11 +116,49 @@ def salvar_perfis(perfis: dict) -> tuple[bool, str]:
         )
         if r.ok:
             st.session_state["gist_aviso"] = ""
-            return True, "Salvo no Gist (perfil + histórico)."
+            return True, "Salvo no Gist (perfil + conversas)."
         return False, f"Erro ao salvar no Gist ({r.status_code}): {r.text[:160]}"
 
     LOCAL_PROFILES.write_text(conteudo, encoding="utf-8")
     return True, "Salvo localmente (pode resetar após reboot)."
+
+
+def persistir_estado_gmail(
+    email: str,
+    bot_name: str,
+    system_instruction: str,
+    avatar_b64: str,
+    active_chat_id: str,
+    chats: dict,
+) -> tuple[bool, str]:
+    ordenados = sorted(
+        chats.items(),
+        key=lambda item: item[1].get("updated_at", ""),
+        reverse=True,
+    )[:MAX_CHATS_GIST]
+    chats_cortados = {
+        cid: {
+            "title": str(c.get("title", "Conversa"))[:60],
+            "updated_at": c.get("updated_at", agora_str()),
+            "messages": (c.get("messages") or [])[-MAX_MSGS_POR_CHAT:],
+        }
+        for cid, c in ordenados
+    }
+    if not chats_cortados:
+        active_chat_id = "chat_inicial"
+        chats_cortados = {active_chat_id: criar_chat_vazio()}
+    elif active_chat_id not in chats_cortados:
+        active_chat_id = next(iter(chats_cortados.keys()))
+
+    perfis_atuais = carregar_perfis()
+    perfis_atuais[email] = {
+        "bot_name": bot_name,
+        "system_instruction": system_instruction,
+        "avatar_b64": avatar_b64,
+        "active_chat_id": active_chat_id,
+        "chats": chats_cortados,
+    }
+    return salvar_perfis(perfis_atuais)
 
 
 def img_to_b64(uploaded_file) -> str:
@@ -119,11 +188,13 @@ def extrair_fontes_busca(response) -> list[str]:
     return fontes
 
 
-def montar_exportacao(bot_name: str, gmail: str, messages: list[dict]) -> str:
+def montar_exportacao(
+    bot_name: str, gmail: str, titulo_chat: str, messages: list[dict]
+) -> str:
     linhas = [
-        f"# Conversa com {bot_name}",
+        f"# {titulo_chat} — {bot_name}",
         f"- Perfil: {gmail or 'sem gmail'}",
-        f"- Exportado em: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        f"- Exportado em: {agora_str()}",
         "",
     ]
     for m in messages:
@@ -146,25 +217,16 @@ def aplicar_perfil_na_sessao(email: str, perfil: dict) -> None:
         "Você é um agente útil e direto. Responda em português.",
     )
     st.session_state["avatar_b64"] = perfil.get("avatar_b64", "")
-    hist = perfil.get("history", [])
-    st.session_state["messages"] = hist if isinstance(hist, list) else []
+    active_id, chats = normalizar_chats_perfil(perfil)
+    st.session_state["chats"] = chats
+    st.session_state["active_chat_id"] = active_id
+    st.session_state["messages"] = list(chats[active_id].get("messages", []))
 
 
-def persistir_estado_gmail(
-    email: str,
-    bot_name: str,
-    system_instruction: str,
-    avatar_b64: str,
-    messages: list[dict],
-) -> tuple[bool, str]:
-    perfis_atuais = carregar_perfis()
-    perfis_atuais[email] = {
-        "bot_name": bot_name,
-        "system_instruction": system_instruction,
-        "avatar_b64": avatar_b64,
-        "history": messages[-MAX_HISTORICO_GIST:],
-    }
-    return salvar_perfis(perfis_atuais)
+if "chats" not in st.session_state:
+    st.session_state["chats"] = {"chat_inicial": criar_chat_vazio()}
+    st.session_state["active_chat_id"] = "chat_inicial"
+    st.session_state["messages"] = []
 
 
 # --- Barra lateral ---
@@ -193,7 +255,6 @@ with st.sidebar:
     if st.session_state.get("gist_aviso"):
         st.warning(st.session_state["gist_aviso"])
 
-    # Troca rápida entre perfis já salvos
     if not gmail_input:
         perfis_disponiveis = carregar_perfis()
         if perfis_disponiveis:
@@ -218,8 +279,33 @@ with st.sidebar:
     if st.session_state.get("gmail_carregado") != gmail_input:
         aplicar_perfil_na_sessao(gmail_input, perfil_atual)
 
-    col_r1, col_r2 = st.columns(2)
-    with col_r1:
+    # --- Histórico de chats ---
+    st.header("Conversas")
+    chats = st.session_state["chats"]
+    active_chat_id = st.session_state["active_chat_id"]
+    if active_chat_id not in chats:
+        active_chat_id = next(iter(chats.keys()))
+        st.session_state["active_chat_id"] = active_chat_id
+        st.session_state["messages"] = list(chats[active_chat_id].get("messages", []))
+
+    col_n1, col_n2 = st.columns(2)
+    with col_n1:
+        if st.button("+ Novo chat", use_container_width=True):
+            novo_id = f"chat_{uuid.uuid4().hex[:8]}"
+            chats[novo_id] = criar_chat_vazio()
+            st.session_state["active_chat_id"] = novo_id
+            st.session_state["messages"] = []
+            if gmail_input:
+                persistir_estado_gmail(
+                    gmail_input,
+                    st.session_state.get("bot_name", "Agente de IA"),
+                    st.session_state.get("system_instruction", ""),
+                    st.session_state.get("avatar_b64", ""),
+                    novo_id,
+                    chats,
+                )
+            st.rerun()
+    with col_n2:
         if st.button("Recarregar Gist", use_container_width=True):
             if not gmail_input:
                 st.error("Digite um Gmail.")
@@ -227,19 +313,67 @@ with st.sidebar:
                 perfis_fresh = carregar_perfis()
                 aplicar_perfil_na_sessao(gmail_input, perfis_fresh.get(gmail_input, {}))
                 st.rerun()
-    with col_r2:
-        if st.button("Limpar conversa", use_container_width=True):
-            st.session_state.messages = []
+
+    ids_ordenados = sorted(
+        chats.keys(),
+        key=lambda cid: chats[cid].get("updated_at", ""),
+        reverse=True,
+    )
+    chat_escolhido = st.selectbox(
+        "Selecione uma conversa",
+        ids_ordenados,
+        index=ids_ordenados.index(active_chat_id),
+        format_func=lambda cid: f"{chats[cid].get('title', 'Conversa')} ({len(chats[cid].get('messages', []))})",
+    )
+    if chat_escolhido != active_chat_id:
+        st.session_state["active_chat_id"] = chat_escolhido
+        st.session_state["messages"] = list(chats[chat_escolhido].get("messages", []))
+        st.rerun()
+
+    chat_atual = chats[active_chat_id]
+    novo_titulo = st.text_input(
+        "Renomear conversa atual",
+        value=chat_atual.get("title", "Nova conversa"),
+        key=f"rename_{active_chat_id}",
+    ).strip()
+    col_c1, col_c2 = st.columns(2)
+    with col_c1:
+        if st.button("Renomear", use_container_width=True):
+            if novo_titulo:
+                chats[active_chat_id]["title"] = novo_titulo[:60]
+                chats[active_chat_id]["updated_at"] = agora_str()
+                if gmail_input:
+                    persistir_estado_gmail(
+                        gmail_input,
+                        st.session_state.get("bot_name", "Agente de IA"),
+                        st.session_state.get("system_instruction", ""),
+                        st.session_state.get("avatar_b64", ""),
+                        active_chat_id,
+                        chats,
+                    )
+                st.rerun()
+    with col_c2:
+        if st.button("Excluir chat", use_container_width=True):
+            if len(chats) > 1:
+                del chats[active_chat_id]
+                prox_id = next(iter(chats.keys()))
+                st.session_state["active_chat_id"] = prox_id
+                st.session_state["messages"] = list(chats[prox_id].get("messages", []))
+            else:
+                chats[active_chat_id] = criar_chat_vazio()
+                st.session_state["messages"] = []
             if gmail_input:
                 persistir_estado_gmail(
                     gmail_input,
                     st.session_state.get("bot_name", "Agente de IA"),
                     st.session_state.get("system_instruction", ""),
                     st.session_state.get("avatar_b64", ""),
-                    [],
+                    st.session_state["active_chat_id"],
+                    chats,
                 )
             st.rerun()
 
+    # --- Identidade ---
     st.header("Identidade da IA")
     bot_name = (
         st.text_input("Nome da IA", key="bot_name").strip() or "Agente de IA"
@@ -280,19 +414,22 @@ with st.sidebar:
         height=100,
     )
 
-    if st.button("Salvar perfil e histórico", use_container_width=True):
+    if st.button("Salvar perfil e conversas", use_container_width=True):
         if not gmail_input:
             st.error("Digite seu Gmail antes de salvar.")
         else:
+            chats[active_chat_id]["messages"] = list(st.session_state.messages)
             ok, msg = persistir_estado_gmail(
                 gmail_input,
                 bot_name,
                 system_instruction,
                 st.session_state.get("avatar_b64", ""),
-                st.session_state.messages,
+                active_chat_id,
+                chats,
             )
             (st.success if ok else st.error)(msg)
 
+    # --- Modelo e recursos ---
     st.header("Modelo e recursos")
     model_name = st.selectbox(
         "Modelo de texto",
@@ -300,31 +437,37 @@ with st.sidebar:
         index=0,
     )
     usar_busca = st.toggle("Pesquisar no Google", value=False)
-    salvar_auto_hist = st.toggle("Salvar histórico no Gist automaticamente", value=True)
+    salvar_auto_hist = st.toggle("Salvar conversas no Gist automaticamente", value=True)
 
     total_msgs = len(st.session_state.messages)
     total_buscas = sum(1 for m in st.session_state.messages if m.get("used_search"))
-    st.caption(f"Contexto: {total_msgs} mensagens · Buscas: {total_buscas}")
+    st.caption(f"Chat atual: {total_msgs} msgs · Buscas: {total_buscas}")
 
     if total_msgs > 0:
-        texto_export = montar_exportacao(bot_name, gmail_input, st.session_state.messages)
+        texto_export = montar_exportacao(
+            bot_name,
+            gmail_input,
+            chats[active_chat_id].get("title", "Conversa"),
+            st.session_state.messages,
+        )
         st.download_button(
-            "Exportar conversa (.md)",
+            "Exportar chat (.md)",
             data=texto_export.encode("utf-8"),
-            file_name="conversa_achstv1.md",
+            file_name=f"{active_chat_id}.md",
             mime="text/markdown",
             use_container_width=True,
         )
         st.download_button(
-            "Exportar conversa (.txt)",
+            "Exportar chat (.txt)",
             data=texto_export.encode("utf-8"),
-            file_name="conversa_achstv1.txt",
+            file_name=f"{active_chat_id}.txt",
             mime="text/plain",
             use_container_width=True,
         )
 
 # --- Cabeçalho ---
 avatar_chat = avatar_bytes if avatar_bytes else "🤖"
+titulo_ativo = chats[active_chat_id].get("title", "Nova conversa")
 
 col_img, col_title = st.columns([1, 9], vertical_alignment="center")
 with col_img:
@@ -335,7 +478,7 @@ with col_img:
 with col_title:
     st.title(bot_name)
     st.caption(
-        "Chat com Gemini, pesquisa no Google e comando `/prompt sua ideia` para gerar prompt em .txt."
+        f"**{titulo_ativo}** · Pesquisa no Google e `/prompt sua ideia` para gerar prompt em .txt."
     )
 
 # --- Histórico ---
@@ -355,7 +498,7 @@ for idx, msg in enumerate(st.session_state.messages):
                 data=msg["prompt_txt"].encode("utf-8"),
                 file_name=f"prompt_{idx}.txt",
                 mime="text/plain",
-                key=f"txt_hist_{idx}",
+                key=f"txt_hist_{active_chat_id}_{idx}",
             )
 
 # --- Entrada ---
@@ -368,6 +511,9 @@ if prompt:
 
     is_prompt_cmd = prompt.lower().startswith("/prompt ")
     ideia_prompt = prompt[8:].strip() if is_prompt_cmd else ""
+
+    if chats[active_chat_id].get("title") in ("Nova conversa", "", None):
+        chats[active_chat_id]["title"] = prompt[:36].strip() or "Nova conversa"
 
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
@@ -396,76 +542,4 @@ if prompt:
                             "Prompt pronto para colar em outro gerador:\n\n"
                             f"```\n{prompt_gerado}\n```"
                         )
-                        st.markdown(reply)
-                        st.download_button(
-                            "Baixar prompt (.txt)",
-                            data=prompt_gerado.encode("utf-8"),
-                            file_name=f"prompt_{len(st.session_state.messages)}.txt",
-                            mime="text/plain",
-                            key=f"txt_now_{len(st.session_state.messages)}",
-                        )
-                        st.session_state.messages.append(
-                            {
-                                "role": "assistant",
-                                "content": reply,
-                                "prompt_txt": prompt_gerado,
-                            }
-                        )
-                    else:
-                        tools = (
-                            [types.Tool(google_search=types.GoogleSearch())]
-                            if usar_busca
-                            else None
-                        )
-                        config = types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            tools=tools,
-                        )
-                        contents = [
-                            types.Content(
-                                role="user" if m["role"] == "user" else "model",
-                                parts=[types.Part.from_text(text=m["content"])],
-                            )
-                            for m in st.session_state.messages
-                        ]
-                        response = client.models.generate_content(
-                            model=model_name,
-                            contents=contents,
-                            config=config,
-                        )
-                        reply = response.text or "(Sem resposta.)"
-                        fontes = extrair_fontes_busca(response) if usar_busca else []
-
-                        st.markdown(reply)
-                        if usar_busca:
-                            st.caption("🔎 Resposta com Pesquisa no Google")
-                        if fontes:
-                            with st.expander("Fontes"):
-                                for src in fontes:
-                                    st.write(f"- {src}")
-
-                        st.session_state.messages.append(
-                            {
-                                "role": "assistant",
-                                "content": reply,
-                                "used_search": usar_busca,
-                                "sources": fontes,
-                            }
-                        )
-            except Exception as e:
-                err = f"Erro: `{e}`"
-                st.markdown(err)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": err}
-                )
-
-    if salvar_auto_hist and gmail_input:
-        ok, msg_save = persistir_estado_gmail(
-            gmail_input,
-            bot_name,
-            system_instruction,
-            st.session_state.get("avatar_b64", ""),
-            st.session_state.messages,
-        )
-        if not ok:
-            st.toast(msg_save)
+                        st.markdown(re
