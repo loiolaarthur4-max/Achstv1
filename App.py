@@ -132,7 +132,6 @@ with st.sidebar:
 
     perfil_atual = perfis.get(gmail_input, {}) if gmail_input else {}
 
-    # Carrega o perfil sempre que o Gmail muda ou ainda não foi carregado nesta sessão
     if st.session_state.get("gmail_carregado") != gmail_input:
         st.session_state["gmail_carregado"] = gmail_input
         st.session_state["bot_name"] = perfil_atual.get("bot_name", "Agente de IA")
@@ -192,11 +191,17 @@ with st.sidebar:
         ["gemini-3.5-flash-lite", "gemini-2.5-flash"],
         index=0,
     )
-    image_model = st.selectbox(
-        "Modelo de imagem",
+    image_model_preset = st.selectbox(
+        "Modelo de imagem (presets)",
         ["gemini-2.5-flash-image", "gemini-3-pro-image-preview"],
         index=0,
     )
+    image_model_custom = st.text_input(
+        "Modelo de imagem personalizado (opcional)",
+        placeholder="Ex.: cole aqui o ID exato do painel",
+    ).strip()
+    image_model = image_model_custom or image_model_preset
+
     usar_busca = st.toggle("Pesquisar no Google", value=False)
     modo_imagem = st.toggle("Gerar imagem na próxima mensagem", value=False)
 
@@ -216,7 +221,7 @@ with col_img:
 with col_title:
     st.title(bot_name)
     st.caption(
-        "Digite `/imagem sua ideia` ou ligue 'Gerar imagem' para criar uma imagem."
+        f"Modelo de imagem ativo: `{image_model}` · Digite `/imagem sua ideia` ou ligue 'Gerar imagem'."
     )
 
 # --- Histórico ---
@@ -253,6 +258,7 @@ if prompt:
     clean_img_prompt = (
         prompt[8:].strip() if prompt.lower().startswith("/imagem ") else prompt
     )
+    modelo_usado = image_model if is_img_request else model_name
 
     with st.chat_message("assistant", avatar=avatar_chat):
         with st.spinner("Gerando imagem..." if is_img_request else "Pensando..."):
@@ -314,13 +320,13 @@ if prompt:
                         )
             except Exception as e:
                 msg_err = str(e)
-                if "limit: 0" in msg_err and "image" in msg_err.lower():
+                if is_img_request and "limit: 0" in msg_err:
                     err = (
-                        "A geração de imagem pela API está com **cota gratuita zerada (`limit: 0`)** "
-                        "neste projeto. O chat de texto continua normal."
+                        f"O modelo **`{modelo_usado}`** retornou cota zerada (`limit: 0`) "
+                        "neste projeto. Confira se o ID digitado bate exatamente com o do painel."
                     )
                 else:
-                    err = f"Erro: `{e}`"
+                    err = f"Erro (`{modelo_usado}`): `{e}`"
                 st.markdown(err)
                 st.session_state.messages.append(
                     {
