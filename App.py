@@ -15,6 +15,7 @@ LOCAL_PROFILES = Path("assets/perfis_gmail.json")
 LOCAL_PROFILES.parent.mkdir(exist_ok=True)
 GIST_FILENAME = "perfis_gmail.json"
 MAX_HISTORICO_GIST = 40
+TIPOS_DOCUMENTO = ["txt", "md", "csv", "json", "py", "pdf"]
 
 PRESETS_INSTRUCAO = {
     "Personalizado (manter atual)": None,
@@ -22,13 +23,6 @@ PRESETS_INSTRUCAO = {
     "Professor paciente": "Explique passo a passo, com exemplos simples e verificação rápida ao final.",
     "Criador de prompts e roteiros": "Transforme ideias em prompts detalhados em inglês e português, prontos para uso.",
     "Suporte comercial (Zínia / Art Floral)": "Ajude com atendimento, planos mensais de reposição e organização de pedidos em português.",
-}
-
-COMANDOS_RAPIDOS = {
-    "/prompt ": "Converta a ideia do usuário em um prompt detalhado para geradores de imagem externos. Responda em duas linhas claras: EN: <prompt em inglês com estilo, iluminação, composição e sem texto> PT: <resumo curto em português>",
-    "/resumir ": "Resuma o texto a seguir em tópicos claros e objetivos em português, sem perder fatos importantes.",
-    "/traduzir ": "Traduza o texto a seguir para inglês natural (ou para português, se já estiver em inglês), mantendo o sentido original.",
-    "/corrigir ": "Corrija gramática, ortografia e clareza do texto a seguir em português, mostrando a versão corrigida e um resumo curto das mudanças.",
 }
 
 st.set_page_config(page_title="Agente de IA", page_icon="🤖", layout="wide")
@@ -93,7 +87,7 @@ def salvar_perfis(perfis: dict) -> tuple[bool, str]:
         )
         if r.ok:
             st.session_state["gist_aviso"] = ""
-            return True, "Salvo no Gist (perfil + notas + histórico)."
+            return True, "Salvo no Gist (perfil + histórico)."
         return False, f"Erro ao salvar no Gist ({r.status_code}): {r.text[:160]}"
 
     LOCAL_PROFILES.write_text(conteudo, encoding="utf-8")
@@ -110,6 +104,21 @@ def img_to_b64(uploaded_file) -> str:
 
 def b64_to_bytes(b64_str: str) -> bytes:
     return base64.b64decode(b64_str.encode("ascii"))
+
+
+def extrair_texto_documento(uploaded_file) -> str:
+    nome = uploaded_file.name.lower()
+    dados = uploaded_file.getvalue()
+    if nome.endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(BytesIO(dados))
+            texto = "\n".join(p.extract_text() or "" for p in reader.pages[:15]).strip()
+            return texto[:12000] if texto else "(PDF sem texto extraível.)"
+        except Exception:
+            return "(Adicione pypdf no requirements.txt para ler PDFs.)"
+    return dados.decode("utf-8", errors="replace")[:12000]
 
 
 def extrair_fontes_busca(response) -> list[str]:
@@ -170,8 +179,8 @@ def montar_exportacao(bot_name: str, gmail: str, messages: list[dict]) -> str:
         papel = "Usuário" if m.get("role") == "user" else bot_name
         linhas.append(f"## {papel}")
         linhas.append(m.get("content", ""))
-        if m.get("attachment_name"):
-            linhas.append(f"_Anexo: {m['attachment_name']}_")
+        if m.get("doc_name"):
+            linhas.append(f"_Documento: {m['doc_name']}_")
         if m.get("used_search"):
             linhas.append("_Fonte: Pesquisa no Google_")
         if m.get("sources"):
@@ -187,7 +196,6 @@ def aplicar_perfil_na_sessao(email: str, perfil: dict) -> None:
         "system_instruction",
         "Você é um agente útil e direto. Responda em português.",
     )
-    st.session_state["notas_rapidas"] = perfil.get("notas", "")
     st.session_state["avatar_b64"] = perfil.get("avatar_b64", "")
     hist = perfil.get("history", [])
     st.session_state["messages"] = hist if isinstance(hist, list) else []
@@ -199,133 +207,15 @@ def persistir_estado_gmail(
     system_instruction: str,
     avatar_b64: str,
     messages: list[dict],
-    notas: str = "",
 ) -> tuple[bool, str]:
     perfis_atuais = carregar_perfis()
-    hist_limpo = [
-        {k: v for k, v in m.items() if k != "attachment_bytes"}
-        for m in messages[-MAX_HISTORICO_GIST:]
-    ]
     perfis_atuais[email] = {
         "bot_name": bot_name,
         "system_instruction": system_instruction,
         "avatar_b64": avatar_b64,
-        "notas": notas,
-        "history": hist_limpo,
+        "history": messages[-MAX_HISTORICO_GIST:],
     }
     return salvar_perfis(perfis_atuais)
-
-
-def extrair_texto_pdf(file_bytes: bytes) -> str:
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(BytesIO(file_bytes))
-        partes = [page.extract_text() or "" for page in reader.pages[:15]]
-        texto = "\n".join(partes).strip()
-        return texto[:12000] if texto else "(PDF sem texto extraível.)"
-    except Exception:
-        return "(Instale pypdf no requirements.txt para extrair texto de PDFs.)"
-
-
-def detectar_comando(texto: str) -> tuple[str | None, str]:
-    baixo = texto.lower()
-    for prefixo in COMANDOS_RAPIDOS:
-        if baixo.startswith(prefixo):
-            return prefixo, texto[len(prefixo) :].strip()
-    return None, texto
-
-
-def montar_contents_gemini(messages: list[dict]) -> list[types.Content]:
-    contents = []
-    for m in messages:
-        role = "user" if m.get("role") == "user" else "model"
-        parts = [types.Part.from_text(text=m.get("content", ""))]
-        if (
-            role == "user"
-            and m.get("attachment_bytes")
-            and str(m.get("attachment_mime", "")).startswith("image/")
-        ):
-            parts.append(
-                types.Part.from_bytes(
-                    data=m["attachment_bytes"],
-                    mime_type=m["attachment_mime"],
-                )
-            )
-        contents.append(types.Content(role=role, parts=parts))
-    return contents
-
-
-def executar_turno_ia(
-    api_key: str,
-    model_name: str,
-    system_instruction: str,
-    temperatura: float,
-    usar_busca: bool,
-    messages_para_enviar: list[dict],
-    comando_prefixo: str | None,
-    conteudo_comando: str,
-) -> dict:
-    with genai.Client(api_key=api_key) as client:
-        if comando_prefixo:
-            config = types.GenerateContentConfig(
-                system_instruction=COMANDOS_RAPIDOS[comando_prefixo],
-                temperature=temperatura,
-            )
-            entrada = conteudo_comando or "(Sem conteúdo.)"
-            response, modelo_usado = gerar_com_retry_e_fallback(
-                client=client,
-                model_name=model_name,
-                contents=entrada,
-                config=config,
-            )
-            bruto = (response.text or entrada).strip()
-            if comando_prefixo == "/prompt ":
-                reply = f"Prompt pronto para colar em outro gerador:\n\n```\n{bruto}\n```"
-                return {
-                    "role": "assistant",
-                    "content": reply,
-                    "prompt_txt": bruto,
-                    "fallback_model": (
-                        modelo_usado if modelo_usado != model_name else None
-                    ),
-                }
-            return {
-                "role": "assistant",
-                "content": bruto,
-                "fallback_model": (
-                    modelo_usado if modelo_usado != model_name else None
-                ),
-            }
-
-        tools = (
-            [types.Tool(google_search=types.GoogleSearch())]
-            if usar_busca
-            else None
-        )
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=temperatura,
-            tools=tools,
-        )
-        contents = montar_contents_gemini(messages_para_enviar)
-        response, modelo_usado = gerar_com_retry_e_fallback(
-            client=client,
-            model_name=model_name,
-            contents=contents,
-            config=config,
-        )
-        reply = response.text or "(Sem resposta.)"
-        fontes = extrair_fontes_busca(response) if usar_busca else []
-        return {
-            "role": "assistant",
-            "content": reply,
-            "used_search": usar_busca,
-            "sources": fontes,
-            "fallback_model": (
-                modelo_usado if modelo_usado != model_name else None
-            ),
-        }
 
 
 with st.sidebar:
@@ -396,7 +286,6 @@ with st.sidebar:
                     st.session_state.get("system_instruction", ""),
                     st.session_state.get("avatar_b64", ""),
                     [],
-                    st.session_state.get("notas_rapidas", ""),
                 )
             st.rerun()
 
@@ -437,17 +326,10 @@ with st.sidebar:
     system_instruction = st.text_area(
         "Instrução",
         key="system_instruction",
-        height=90,
+        height=100,
     )
 
-    notas_rapidas = st.text_area(
-        "Notas rápidas (Gist)",
-        key="notas_rapidas",
-        height=80,
-        placeholder="Links, ideias, pedidos ou prompts favoritos...",
-    )
-
-    if st.button("Salvar perfil, notas e histórico", use_container_width=True):
+    if st.button("Salvar perfil e histórico", use_container_width=True):
         if not gmail_input:
             st.error("Digite seu Gmail antes de salvar.")
         else:
@@ -457,7 +339,6 @@ with st.sidebar:
                 system_instruction,
                 st.session_state.get("avatar_b64", ""),
                 st.session_state.messages,
-                notas_rapidas,
             )
             (st.success if ok else st.error)(msg)
 
@@ -466,13 +347,6 @@ with st.sidebar:
         "Modelo de texto",
         ["gemini-3.5-flash-lite", "gemini-2.5-flash"],
         index=0,
-    )
-    temperatura = st.slider(
-        "Criatividade (temperatura)",
-        min_value=0.0,
-        max_value=1.5,
-        value=0.7,
-        step=0.1,
     )
     usar_busca = st.toggle("Pesquisar no Google", value=False)
     salvar_auto_hist = st.toggle("Salvar histórico no Gist automaticamente", value=True)
@@ -509,52 +383,151 @@ with col_img:
 with col_title:
     st.title(bot_name)
     st.caption(
-        "Comandos: `/prompt`, `/resumir`, `/traduzir`, `/corrigir` · Pesquisa no Google · Upload de arquivos."
+        "Envio de documentos (.txt, .md, .csv, .json, .py, .pdf), pesquisa no Google e `/prompt`."
     )
 
-anexo_chat = st.file_uploader(
-    "Anexar arquivo ou imagem para analisar",
-    type=["txt", "md", "csv", "json", "py", "pdf", "png", "jpg", "jpeg", "webp"],
-    key="anexo_chat",
+documento_enviado = st.file_uploader(
+    "Enviar documento para analisar",
+    type=TIPOS_DOCUMENTO,
+    key="documento_enviado",
 )
 
-pode_regenerar = (
-    len(st.session_state.messages) >= 2
-    and st.session_state.messages[-1].get("role") == "assistant"
-    and st.session_state.messages[-2].get("role") == "user"
-)
-if pode_regenerar:
-    if st.button("🔄 Regenerar última resposta"):
-        if not api_key:
-            st.error("Cole sua Gemini API Key na barra lateral.")
-        else:
-            ultimo_user = st.session_state.messages[-2]
-            cmd_p, cmd_c = detectar_comando(ultimo_user.get("content", ""))
-            base_msgs = st.session_state.messages[:-1]
-            with st.spinner("Regenerando..."):
-                try:
-                    nova_resp = executar_turno_ia(
-                        api_key=api_key,
-                        model_name=model_name,
-                        system_instruction=system_instruction,
-                        temperatura=temperatura,
-                        usar_busca=usar_busca,
-                        messages_para_enviar=base_msgs,
-                        comando_prefixo=cmd_p,
-                        conteudo_comando=cmd_c,
-                    )
-                    st.session_state.messages[-1] = nova_resp
-                    if salvar_auto_hist and gmail_input:
-                        persistir_estado_gmail(
-                            gmail_input,
-                            bot_name,
-                            system_instruction,
-                            st.session_state.get("avatar_b64", ""),
-                            st.session_state.messages,
-                            notas_rapidas,
+for idx, msg in enumerate(st.session_state.messages):
+    avatar = avatar_chat if msg["role"] == "assistant" else None
+    with st.chat_message(msg["role"], avatar=avatar):
+        st.markdown(msg["content"])
+        if msg.get("doc_name"):
+            st.caption(f"📄 Documento: `{msg['doc_name']}`")
+        if msg.get("fallback_model"):
+            st.caption(f"⚡ Fallback automático: `{msg['fallback_model']}`")
+        if msg.get("used_search"):
+            st.caption("🔎 Resposta com Pesquisa no Google")
+        if msg.get("sources"):
+            with st.expander("Fontes"):
+                for src in msg["sources"]:
+                    st.write(f"- {src}")
+        if msg.get("prompt_txt"):
+            st.download_button(
+                "Baixar prompt (.txt)",
+                data=msg["prompt_txt"].encode("utf-8"),
+                file_name=f"prompt_{idx}.txt",
+                mime="text/plain",
+                key=f"txt_hist_{idx}",
+            )
+
+prompt = st.chat_input(f"Fale com {bot_name}...")
+
+if prompt:
+    if not api_key:
+        st.error("Cole sua Gemini API Key na barra lateral.")
+        st.stop()
+
+    is_prompt_cmd = prompt.lower().startswith("/prompt ")
+    ideia_prompt = prompt[8:].strip() if is_prompt_cmd else ""
+
+    doc_nome = None
+    conteudo_msg = prompt
+    if documento_enviado is not None:
+        doc_nome = documento_enviado.name
+        trecho_doc = extrair_texto_documento(documento_enviado)
+        conteudo_msg = (
+            f"{prompt}\n\n[Documento: {doc_nome}]\n```\n{trecho_doc}\n```"
+        )
+
+    msg_user = {"role": "user", "content": conteudo_msg}
+    if doc_nome:
+        msg_user["doc_name"] = doc_nome
+    st.session_state.messages.append(msg_user)
+
+    with st.chat_message("user"):
+        st.markdown(conteudo_msg)
+        if doc_nome:
+            st.caption(f"📄 Documento: `{doc_nome}`")
+
+    with st.chat_message("assistant", avatar=avatar_chat):
+        with st.spinner("Montando prompt..." if is_prompt_cmd else "Pensando..."):
+            try:
+                with genai.Client(api_key=api_key) as client:
+                    if is_prompt_cmd:
+                        instrucao_prompt = (
+                            "Converta a ideia do usuário em um prompt detalhado para geradores de imagem externos. "
+                            "Responda em duas linhas claras: "
+                            "EN: <prompt em inglês com estilo, iluminação, composição e sem texto> "
+                            "PT: <resumo curto em português>"
                         )
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Erro ao regenerar: `{e}`")
+                        entrada_prompt = (
+                            f"{ideia_prompt}\n\n{conteudo_msg}"
+                            if doc_nome
+                            else ideia_prompt
+                        )
+                        response, modelo_usado = gerar_com_retry_e_fallback(
+                            client=client,
+                            model_name=model_name,
+                            contents=entrada_prompt,
+                            config=types.GenerateContentConfig(
+                                system_instruction=instrucao_prompt,
+                            ),
+                        )
+                        prompt_gerado = (response.text or ideia_prompt).strip()
+                        reply = (
+                            "Prompt pronto para colar em outro gerador:\n\n"
+                            f"```\n{prompt_gerado}\n```"
+                        )
+                        st.markdown(reply)
+                        if modelo_usado != model_name:
+                            st.caption(f"⚡ Fallback automático: `{modelo_usado}`")
+                        st.download_button(
+                            "Baixar prompt (.txt)",
+                            data=prompt_gerado.encode("utf-8"),
+                            file_name=f"prompt_{len(st.session_state.messages)}.txt",
+                            mime="text/plain",
+                            key=f"txt_now_{len(st.session_state.messages)}",
+                        )
+                        st.session_state.messages.append(
+                            {
+                                "role": "assistant",
+                                "content": reply,
+                                "prompt_txt": prompt_gerado,
+                                "fallback_model": (
+                                    modelo_usado if modelo_usado != model_name else None
+                                ),
+                            }
+                        )
+                    else:
+                        tools = (
+                            [types.Tool(google_search=types.GoogleSearch())]
+                            if usar_busca
+                            else None
+                        )
+                        config = types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            tools=tools,
+                        )
+                        contents = [
+                            types.Content(
+                                role="user" if m["role"] == "user" else "model",
+                                parts=[types.Part.from_text(text=m["content"])],
+                            )
+                            for m in st.session_state.messages
+                        ]
+                        response, modelo_usado = gerar_com_retry_e_fallback(
+                            client=client,
+                            model_name=model_name,
+                            contents=contents,
+                            config=config,
+                        )
+                        reply = response.text or "(Sem resposta.)"
+                        fontes = extrair_fontes_busca(response) if usar_busca else []
 
-for
+                        st.markdown(reply)
+                        if modelo_usado != model_name:
+                            st.caption(f"⚡ Fallback automático: `{modelo_usado}`")
+                        if usar_busca:
+                            st.caption("🔎 Resposta com Pesquisa no Google")
+                        if fontes:
+                            with st.expander("Fontes"):
+                                for src in fontes:
+                                    st.write(f"- {src}")
+
+                        st.session_state.messages.append(
+                            
